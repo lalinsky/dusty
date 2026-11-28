@@ -316,7 +316,7 @@ pub const Request = struct {
     /// a body that does not decode with `error.InvalidJson`, answered with
     /// a 400 whose message names the json.zig error.
     pub fn json(self: *Request, comptime T: type) !?T {
-        if (!build_options.json) @compileError("Request.json needs the json build option");
+        if (!build_options.json) @compileError("Request.json needs the json build option, set `.json = .bundled` in the dusty dependency");
         const b = try self.body() orelse return null;
         if (self.content_type != .json) return self.bodyFail(.unsupported_media_type, error.NotJson, null);
         return json_lib.decodeFromSliceLeaky(T, self.arena, b, .{}) catch |err| switch (err) {
@@ -335,7 +335,7 @@ pub const Request = struct {
     /// `error.InvalidMsgpack`, answered with a 400 whose message names the
     /// msgpack.zig error.
     pub fn msgpack(self: *Request, comptime T: type) !?T {
-        if (!build_options.msgpack) @compileError("Request.msgpack needs the msgpack build option");
+        if (!build_options.msgpack) @compileError("Request.msgpack needs the msgpack build option, set `.msgpack = .bundled` in the dusty dependency");
         const b = try self.body() orelse return null;
         if (self.content_type != .msgpack) return self.bodyFail(.unsupported_media_type, error.NotMsgpack, null);
         return msgpack_lib.decodeFromSliceLeaky(T, self.arena, b, .{}) catch |err| switch (err) {

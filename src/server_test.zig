@@ -1935,7 +1935,7 @@ fn expectClientErrors(answer_client_errors: bool, want: []const [2][]const u8) !
     defer server.deinit();
     server.router.get("/list", ClientErrorApp.list);
     server.router.post("/upload", ClientErrorApp.upload);
-    server.router.post("/json", ClientErrorApp.json);
+    if (has_json) server.router.post("/json", ClientErrorApp.json);
     server.router.post("/form", ClientErrorApp.form);
 
     var server_future = try io.concurrent(struct {
@@ -1953,8 +1953,11 @@ fn expectClientErrors(answer_client_errors: bool, want: []const [2][]const u8) !
     var write_buf: [1024]u8 = undefined;
     var writer = stream.writer(io, &write_buf);
     try writer.interface.writeAll("GET /list?page=x HTTP/1.1\r\nHost: x\r\n\r\n" ++
-        "POST /json HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}" ++
-        "POST /json HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{x" ++
+        (if (has_json)
+            "POST /json HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}" ++
+                "POST /json HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{x"
+        else
+            "") ++
         "POST /form HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}" ++
         // The 413 closes the connection, so it goes last.
         "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 8\r\n\r\n12345678");
@@ -1971,26 +1974,30 @@ fn expectClientErrors(answer_client_errors: bool, want: []const [2][]const u8) !
     }
 }
 
+const has_json = @import("build_options").json;
+
+/// The responses to the JSON requests, which are only sent with the `json`
+/// build option.
+fn withJson(comptime before: anytype, comptime json: anytype, comptime after: anytype) [before.len + (if (has_json) json.len else 0) + after.len][2][]const u8 {
+    return before ++ (if (has_json) json else [0][2][]const u8{}) ++ after;
+}
+
 test "Server: what the client got wrong is answered by the server" {
-    if (comptime !@import("build_options").json) return error.SkipZigTest;
-    try expectClientErrors(true, &.{
-        .{ "400", "400 Bad Request\n" },
-        .{ "415", "415 Unsupported Media Type\n" },
-        .{ "400", "400 Bad Request: SyntaxError\n" },
-        .{ "415", "415 Unsupported Media Type\n" },
-        .{ "413", "413 Content Too Large\n" },
-    });
+    const want = withJson(
+        [_][2][]const u8{.{ "400", "400 Bad Request\n" }},
+        [_][2][]const u8{ .{ "415", "415 Unsupported Media Type\n" }, .{ "400", "400 Bad Request: SyntaxError\n" } },
+        [_][2][]const u8{ .{ "415", "415 Unsupported Media Type\n" }, .{ "413", "413 Content Too Large\n" } },
+    );
+    try expectClientErrors(true, &want);
 }
 
 test "Server: with answer_client_errors off, uncaughtError answers what the client got wrong" {
-    if (comptime !@import("build_options").json) return error.SkipZigTest;
-    try expectClientErrors(false, &.{
-        .{ "400", "app 400 InvalidValue" },
-        .{ "415", "app 415 NotJson" },
-        .{ "400", "app 400 InvalidJson" },
-        .{ "415", "app 415 NotForm" },
-        .{ "413", "app 413 BodyTooBig" },
-    });
+    const want = withJson(
+        [_][2][]const u8{.{ "400", "app 400 InvalidValue" }},
+        [_][2][]const u8{ .{ "415", "app 415 NotJson" }, .{ "400", "app 400 InvalidJson" } },
+        [_][2][]const u8{ .{ "415", "app 415 NotForm" }, .{ "413", "app 413 BodyTooBig" } },
+    );
+    try expectClientErrors(false, &want);
 }
 
 /// Sends `head`, then `body_len` bytes of body the server will not read, and

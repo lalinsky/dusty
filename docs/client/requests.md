@@ -39,7 +39,8 @@ so check the status yourself.
 To send JSON, encode it with [json.zig](../server/serialization.md) or `std.json` into a buffer
 first, and pass that as the body. With the `json` [build option](../build-options.md),
 `response.json(T)` decodes a JSON response into a `T`, and `response.msgpack(T)` does the same for
-MessagePack with the `msgpack` option.
+MessagePack with the `msgpack` option. Neither looks at the content type. The value is allocated
+from the response's arena, so it's gone after `response.deinit()`.
 
 ## Query Strings
 

@@ -880,18 +880,20 @@ pub const ClientResponse = struct {
     }
 
     /// Decodes the body as JSON into `T`, with json.zig, into the response's
-    /// arena. Null when there is no body. Needs the `json` build option.
+    /// arena, so the value is gone after `deinit`. Null when there is no
+    /// body. The content type is not checked. Needs the `json` build option.
     pub fn json(self: *ClientResponse, comptime T: type) !?T {
-        if (!build_options.json) @compileError("ClientResponse.json needs the json build option");
+        if (!build_options.json) @compileError("ClientResponse.json needs the json build option, set `.json = .bundled` in the dusty dependency");
         const b = try self.body() orelse return null;
         return try json_lib.decodeFromSliceLeaky(T, self.arena, b, .{});
     }
 
     /// Decodes the body as MessagePack into `T`, with msgpack.zig, into the
-    /// response's arena. Null when there is no body. Needs the `msgpack`
-    /// build option.
+    /// response's arena, so the value is gone after `deinit`. Null when there
+    /// is no body. The content type is not checked. Needs the `msgpack` build
+    /// option.
     pub fn msgpack(self: *ClientResponse, comptime T: type) !?T {
-        if (!build_options.msgpack) @compileError("ClientResponse.msgpack needs the msgpack build option");
+        if (!build_options.msgpack) @compileError("ClientResponse.msgpack needs the msgpack build option, set `.msgpack = .bundled` in the dusty dependency");
         const b = try self.body() orelse return null;
         return try msgpack_lib.decodeFromSliceLeaky(T, self.arena, b, .{});
     }

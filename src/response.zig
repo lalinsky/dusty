@@ -927,7 +927,7 @@ pub const Response = struct {
     /// If the encoding fails, what it wrote is discarded, so the handler can
     /// still send something else.
     pub fn json(self: *Response, value: anytype, options: JsonOptions) !void {
-        if (!build_options.json) @compileError("Response.json needs the json build option");
+        if (!build_options.json) @compileError("Response.json needs the json build option, set `.json = .bundled` in the dusty dependency");
         // The open writer owns the segment being filled, and would write
         // over this, or publish a length past the end of it.
         if (self.body_writer_buffering) return error.BodyWriterOpen;
@@ -1085,7 +1085,7 @@ pub const Response = struct {
     /// If the encoding fails, what it wrote is discarded, so the handler can
     /// still send something else.
     pub fn msgpack(self: *Response, value: anytype) !void {
-        if (!build_options.msgpack) @compileError("Response.msgpack needs the msgpack build option");
+        if (!build_options.msgpack) @compileError("Response.msgpack needs the msgpack build option, set `.msgpack = .bundled` in the dusty dependency");
         if (self.body_writer_buffering) return error.BodyWriterOpen;
         return self.encode(.msgpack, msgpack_lib.encode, value);
     }

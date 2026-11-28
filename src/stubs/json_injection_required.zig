@@ -4,6 +4,6 @@
 comptime {
     @compileError(
         "Dusty was built with json=custom, but no JSON module was injected; " ++
-            "call dusty.module(\"dusty\").addImport(\"json\", custom_json.module(\"json\"))",
+            "call dusty_dep.module(\"dusty\").addImport(\"json\", custom_json.module(\"json\"))",
     );
 }

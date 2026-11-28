@@ -9,12 +9,9 @@ pub fn build(b: *std.Build) void {
     const dusty_dep = b.dependency("dusty", .{
         .target = target,
         .optimize = optimize,
+        .json = .bundled,
     });
     const zio = b.dependency("zio", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const json = b.dependency("json", .{
         .target = target,
         .optimize = optimize,
     });
@@ -47,7 +44,6 @@ pub fn build(b: *std.Build) void {
     });
     exe.root_module.addImport("dusty", dusty_mod);
     exe.root_module.addImport("zio", zio.module("zio"));
-    exe.root_module.addImport("json", json.module("json"));
     exe.root_module.addImport("pg", pg.module("pg"));
     exe.root_module.addImport("zt", zt_dep.module("zt"));
     // --8<-- [start:assets]

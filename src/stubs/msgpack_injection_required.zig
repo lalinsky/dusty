@@ -4,6 +4,6 @@
 comptime {
     @compileError(
         "Dusty was built with msgpack=custom, but no MessagePack module was injected; " ++
-            "call dusty.module(\"dusty\").addImport(\"msgpack\", custom_msgpack.module(\"msgpack\"))",
+            "call dusty_dep.module(\"dusty\").addImport(\"msgpack\", custom_msgpack.module(\"msgpack\"))",
     );
 }

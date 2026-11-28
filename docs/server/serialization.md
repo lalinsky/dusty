@@ -14,17 +14,16 @@ const dusty_dep = b.dependency("dusty", .{
 ```
 
 See [Build Options](../build-options.md) for how to use your own copy of either library. If you'd
-rather use `std.json`, you don't need either option, see [Using std.json](#using-stdjson).
+rather use `std.json`, you don't need either option. [Using std.json](#using-stdjson) shows how.
 
 ## Encoding
 
-`res.json` sets the body to a value encoded as JSON, and `res.msgpack` as MessagePack:
+`res.json` sets the body to a value encoded as JSON, and `res.msgpack` as MessagePack. This handler
+from [examples/todo](https://github.com/lalinsky/dusty/tree/main/examples/todo) sends the list of
+to-dos:
 
 ```zig
-fn getUser(id: http.Path("id", u64), res: *http.Response) !void {
-    const user = try loadUser(id.value);
-    try res.json(user, .{});
-}
+--8<-- "examples/todo/src/main.zig:api"
 ```
 
 The second argument to `res.json` is json.zig's encode options. Optional fields that are null are
@@ -90,12 +89,17 @@ fn getUser(
 ## Other Serializers
 
 [`res.encode`](../../apidocs/#http.Response.encode) writes a value as the body with any serializer's
-function that writes to a `std.Io.Writer`. This handler from
-[examples/todo](https://github.com/lalinsky/dusty/tree/main/examples/todo) sends the list of to-dos
-with json.zig's `encode`:
+function that writes to a `std.Io.Writer`. Here it is with `std.json`:
 
 ```zig
---8<-- "examples/todo/src/main.zig:api"
+fn writeJson(value: anytype, writer: *std.Io.Writer) !void {
+    try std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, writer);
+}
+
+fn getUser(id: http.Path("id", u64), res: *http.Response) !void {
+    const user = try loadUser(id.value);
+    try res.encode(.json, writeJson, user);
+}
 ```
 
 The first argument is the content type, then the encode function, then the value. `res.encode` tells
@@ -105,14 +109,10 @@ value, and a `std.mem.Allocator` if the function takes one. So
 
 ## Using std.json
 
-`std.json` works without any build option. Give `res.encode` a function that writes with it, and
-parse `req.body()` yourself:
+`std.json` works without any build option. Encode with `res.encode` and a function like `writeJson`
+above, and parse `req.body()` yourself:
 
 ```zig
-fn writeJson(value: anytype, writer: *std.Io.Writer) !void {
-    try std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, writer);
-}
-
 fn updateUser(id: http.Path("id", u64), req: *http.Request, res: *http.Response) !void {
     const body = try req.body() orelse return res.fail(.bad_request, .{ .message = "missing body" });
     const input = std.json.parseFromSliceLeaky(UserInput, req.arena, body, .{}) catch |err| switch (err) {
