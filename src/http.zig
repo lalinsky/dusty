@@ -767,32 +767,26 @@ pub const ContentType = enum(u32) {
     multipart_form,
     unknown,
 
+    /// The type a `Content-Type` value names, in any case and with any
+    /// parameters. An `application/...+json` type such as
+    /// `application/problem+json` is `.json`, and `application/msgpack` and
+    /// `application/x-msgpack` are `.msgpack`.
     pub fn fromContentType(value: []const u8) ContentType {
-        if (value.len == 0) {
-            return .unknown;
+        const end = std.mem.indexOfScalar(u8, value, ';') orelse value.len;
+        const media_type = std.mem.trim(u8, value[0..end], " \t");
+
+        if (media_type.len > "application/+json".len and
+            std.ascii.startsWithIgnoreCase(media_type, "application/") and
+            std.ascii.endsWithIgnoreCase(media_type, "+json"))
+        {
+            return .json;
         }
 
         var main_buffer: [33]u8 = undefined;
-        var main_length: usize = 0;
-
-        while (main_length < value.len) {
-            if (value[main_length] == ';') {
-                break;
-            }
-
-            if (main_length >= main_buffer.len) {
-                return .unknown;
-            }
-
-            main_buffer[main_length] = std.ascii.toLower(value[main_length]);
-            main_length += 1;
-        }
-
-        if (main_length < 8) {
+        if (media_type.len < 8 or media_type.len > main_buffer.len) {
             return .unknown;
         }
-
-        const main = main_buffer[0..main_length];
+        const main = std.ascii.lowerString(&main_buffer, media_type);
         const hash = std.hash.Fnv1a_32.hash(main);
 
         if ((hash == comptime std.hash.Fnv1a_32.hash("text/plain")) and std.mem.eql(u8, main, "text/plain")) return .text;
@@ -802,6 +796,8 @@ pub const ContentType = enum(u32) {
         if ((hash == comptime std.hash.Fnv1a_32.hash("application/xml")) and std.mem.eql(u8, main, "application/xml")) return .xml;
         if ((hash == comptime std.hash.Fnv1a_32.hash("application/json")) and std.mem.eql(u8, main, "application/json")) return .json;
         if ((hash == comptime std.hash.Fnv1a_32.hash("application/vnd.msgpack")) and std.mem.eql(u8, main, "application/vnd.msgpack")) return .msgpack;
+        if ((hash == comptime std.hash.Fnv1a_32.hash("application/msgpack")) and std.mem.eql(u8, main, "application/msgpack")) return .msgpack;
+        if ((hash == comptime std.hash.Fnv1a_32.hash("application/x-msgpack")) and std.mem.eql(u8, main, "application/x-msgpack")) return .msgpack;
         if ((hash == comptime std.hash.Fnv1a_32.hash("application/cbor")) and std.mem.eql(u8, main, "application/cbor")) return .cbor;
         if ((hash == comptime std.hash.Fnv1a_32.hash("application/yaml")) and std.mem.eql(u8, main, "application/yaml")) return .yaml;
         if ((hash == comptime std.hash.Fnv1a_32.hash("image/png")) and std.mem.eql(u8, main, "image/png")) return .png;
@@ -912,6 +908,27 @@ test "ContentType: parse from Content-Type" {
     try std.testing.expectEqual(ContentType.json, ContentType.fromContentType("application/json; charset=UTF-8"));
     try std.testing.expectEqual(ContentType.form, ContentType.fromContentType("application/x-www-form-urlencoded; charset=UTF-8"));
     try std.testing.expectEqual(ContentType.unknown, ContentType.fromContentType(""));
+}
+
+test "ContentType: JSON and MessagePack variants" {
+    const cases = [_]struct { []const u8, ContentType }{
+        .{ "application/json", .json },
+        .{ "Application/JSON; charset=utf-8", .json },
+        .{ "application/json ; charset=utf-8", .json },
+        .{ "application/problem+json", .json },
+        .{ "application/vnd.api+json ; charset=utf-8", .json },
+        .{ "application/vnd.example.some-long-name.v3+json", .json },
+        .{ "application/+json", .unknown },
+        .{ "text/json+json", .unknown },
+        .{ "application/vnd.msgpack", .msgpack },
+        .{ "application/vnd.msgpack ; x=y", .msgpack },
+        .{ "application/msgpack", .msgpack },
+        .{ "Application/X-MsgPack", .msgpack },
+        .{ "text/plain", .text },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case[1], ContentType.fromContentType(case[0]));
+    }
 }
 
 test "ContentType: parse from file extension" {

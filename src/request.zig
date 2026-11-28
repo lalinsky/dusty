@@ -311,15 +311,14 @@ pub const Request = struct {
     /// Decodes the body as JSON into `T`, with json.zig, into the request
     /// arena. Null when there is no body. Needs the `json` build option.
     ///
-    /// A body has to say it is JSON: `application/json` or
-    /// `application/*+json`. Otherwise this fails with `error.NotJson`,
-    /// answered with a 415, and a body that does not decode with
-    /// `error.InvalidJson`, answered with a 400 whose message names the
-    /// json.zig error.
+    /// A body has to say it is JSON, with a content type that is `.json`.
+    /// Otherwise this fails with `error.NotJson`, answered with a 415, and
+    /// a body that does not decode with `error.InvalidJson`, answered with
+    /// a 400 whose message names the json.zig error.
     pub fn json(self: *Request, comptime T: type) !?T {
         if (!build_options.json) @compileError("Request.json needs the json build option");
         const b = try self.body() orelse return null;
-        if (!self.isJson()) return self.bodyFail(.unsupported_media_type, error.NotJson, null);
+        if (self.content_type != .json) return self.bodyFail(.unsupported_media_type, error.NotJson, null);
         return json_lib.decodeFromSliceLeaky(T, self.arena, b, .{}) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             // Decoded from a slice, whose reader cannot fail.
@@ -332,42 +331,19 @@ pub const Request = struct {
     /// request arena. Null when there is no body. Needs the `msgpack` build
     /// option.
     ///
-    /// A body has to say it is MessagePack: `application/vnd.msgpack`,
-    /// `application/msgpack` or `application/x-msgpack`. Otherwise this
-    /// fails with `error.NotMsgpack`, answered with a 415, and a body that
-    /// does not decode with `error.InvalidMsgpack`, answered with a 400
-    /// whose message names the msgpack.zig error.
+    /// A body has to say it is MessagePack, with a content type that is
+    /// `.msgpack`. Otherwise this fails with `error.NotMsgpack`, answered
+    /// with a 415, and a body that does not decode with
+    /// `error.InvalidMsgpack`, answered with a 400 whose message names the
+    /// msgpack.zig error.
     pub fn msgpack(self: *Request, comptime T: type) !?T {
         if (!build_options.msgpack) @compileError("Request.msgpack needs the msgpack build option");
         const b = try self.body() orelse return null;
-        if (!self.isMsgpack()) return self.bodyFail(.unsupported_media_type, error.NotMsgpack, null);
+        if (self.content_type != .msgpack) return self.bodyFail(.unsupported_media_type, error.NotMsgpack, null);
         return msgpack_lib.decodeFromSliceLeaky(T, self.arena, b) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             else => |e| return self.bodyFail(.bad_request, error.InvalidMsgpack, @errorName(e)),
         };
-    }
-
-    fn isJson(self: *const Request) bool {
-        if (self.content_type == .json) return true;
-        const media_type = self.mediaType() orelse return false;
-        if (std.ascii.eqlIgnoreCase(media_type, "application/json")) return true;
-        return media_type.len > "application/+json".len and
-            std.ascii.startsWithIgnoreCase(media_type, "application/") and
-            std.ascii.endsWithIgnoreCase(media_type, "+json");
-    }
-
-    fn isMsgpack(self: *const Request) bool {
-        if (self.content_type == .msgpack) return true;
-        const media_type = self.mediaType() orelse return false;
-        return std.ascii.eqlIgnoreCase(media_type, "application/msgpack") or
-            std.ascii.eqlIgnoreCase(media_type, "application/x-msgpack");
-    }
-
-    /// The `Content-Type` without its parameters.
-    fn mediaType(self: *const Request) ?[]const u8 {
-        const value = self.headers.get("Content-Type") orelse return null;
-        const end = std.mem.indexOfScalar(u8, value, ';') orelse value.len;
-        return std.mem.trim(u8, value[0..end], " \t");
     }
 
     /// Records what the client got wrong as the response's `failure`, and
@@ -1625,48 +1601,6 @@ test "Request.cookies: parse cookies from header" {
     try std.testing.expectEqualStrings("abc123", cookies.get("session").?);
     try std.testing.expectEqualStrings("john", cookies.get("user").?);
     try std.testing.expectEqual(null, cookies.get("missing"));
-}
-
-test "Request.msgpack: takes only MessagePack media types" {
-    const cases = [_]struct { []const u8, bool }{
-        .{ "application/vnd.msgpack", true },
-        .{ "application/msgpack; charset=binary", true },
-        .{ "Application/X-MsgPack", true },
-        .{ "application/json", false },
-        .{ "text/plain", false },
-    };
-    for (cases) |c| {
-        var req: Request = .{ .arena = undefined, .transport = undefined, .parser = undefined };
-        req.headers = try .init(std.testing.allocator, 1);
-        defer req.headers.deinit(std.testing.allocator);
-        try req.headers.put("Content-Type", c[0]);
-        req.content_type = http.ContentType.fromContentType(c[0]);
-        try std.testing.expectEqual(c[1], req.isMsgpack());
-    }
-}
-
-test "Request.json: takes only JSON media types" {
-    const cases = [_]struct { []const u8, bool }{
-        .{ "application/json", true },
-        .{ "Application/JSON; charset=utf-8", true },
-        .{ "application/problem+json", true },
-        .{ "application/vnd.api+json ; charset=utf-8", true },
-        .{ "application/json ; charset=utf-8", true },
-        .{ "application/+json", false },
-        .{ "text/plain", false },
-        .{ "application/x-www-form-urlencoded", false },
-        .{ "text/json+json", false },
-    };
-    for (cases) |c| {
-        var req: Request = .{ .arena = undefined, .transport = undefined, .parser = undefined };
-        req.headers = try .init(std.testing.allocator, 1);
-        defer req.headers.deinit(std.testing.allocator);
-        try req.headers.put("Content-Type", c[0]);
-        req.content_type = http.ContentType.fromContentType(c[0]);
-        try std.testing.expectEqual(c[1], req.isJson());
-    }
-    var req: Request = .{ .arena = undefined, .transport = undefined, .parser = undefined };
-    try std.testing.expect(!req.isJson());
 }
 
 test "Request.formData: basic key and value" {

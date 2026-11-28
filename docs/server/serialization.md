@@ -49,10 +49,13 @@ fn updateUser(id: http.Path("id", u64), req: *http.Request, res: *http.Response)
 }
 ```
 
-A body sent with a different content type fails with `error.NotJson` or `error.NotMsgpack`, and the
-server answers with a 415. A body that doesn't decode, or doesn't match the type, fails with
-`error.InvalidJson` or `error.InvalidMsgpack`, and the server answers with a 400. Unknown fields are
-rejected by default. The json.zig documentation shows how to skip them.
+JSON has to be sent as `application/json`, or as an `application/...+json` type such as
+`application/problem+json`. MessagePack has to be sent as `application/vnd.msgpack`,
+`application/msgpack` or `application/x-msgpack`. `req.content_type` is `.json` or `.msgpack` for
+all of them. A body sent with a different content type fails with `error.NotJson` or
+`error.NotMsgpack`, and the server answers with a 415. A body that doesn't decode, or doesn't match
+the type, fails with `error.InvalidJson` or `error.InvalidMsgpack`, and the server answers with a
+400. Unknown fields are rejected by default. The json.zig documentation shows how to skip them.
 
 ## Custom Encoding
 
