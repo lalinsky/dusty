@@ -106,6 +106,68 @@ const Origin = struct {
     }
 };
 
+/// Headers as a JSON object. A name sent more than once becomes an array,
+/// because an object can't hold the same key twice.
+const HeadersJson = struct {
+    headers: http.Headers,
+
+    pub fn jsonStringify(self: HeadersJson, jw: anytype) !void {
+        const all = self.headers.iterator();
+        try jw.beginObject();
+        for (all.keys, all.values, 0..) |name, value, i| {
+            // Later copies are written with the first.
+            if (hasName(all.keys[0..i], name)) continue;
+            try jw.objectField(name);
+            if (!hasName(all.keys[i + 1 ..], name)) {
+                try jw.write(value);
+                continue;
+            }
+            try jw.beginArray();
+            for (all.keys[i..], all.values[i..]) |other, other_value| {
+                if (std.ascii.eqlIgnoreCase(other, name)) try jw.write(other_value);
+            }
+            try jw.endArray();
+        }
+        try jw.endObject();
+    }
+
+    fn hasName(names: []const []const u8, name: []const u8) bool {
+        for (names) |other| {
+            if (std.ascii.eqlIgnoreCase(other, name)) return true;
+        }
+        return false;
+    }
+};
+
+/// Query or form parameters as a JSON object.
+const ParamsJson = struct {
+    params: http.Params,
+
+    pub fn jsonStringify(self: ParamsJson, jw: anytype) !void {
+        try jw.beginObject();
+        for (self.params.entries()) |entry| {
+            try jw.objectField(entry.key);
+            try jw.write(entry.value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Cookies as a JSON object of name to value.
+const CookiesJson = struct {
+    cookies: http.Cookie,
+
+    pub fn jsonStringify(self: CookiesJson, jw: anytype) !void {
+        try jw.beginObject();
+        var it = self.cookies.iterator();
+        while (it.next()) |entry| {
+            try jw.objectField(entry.name);
+            try jw.write(entry.value);
+        }
+        try jw.endObject();
+    }
+};
+
 /// httpbin reports an absolute URL, and clients parse it for the host, so
 /// rebuild one from the Host header rather than echoing the path.
 fn absoluteUrl(req: *Request, res: *Response) ![]const u8 {
@@ -120,13 +182,13 @@ fn absoluteUrl(req: *Request, res: *Response) ![]const u8 {
 /// reports a `method`; `json` is the exception, and is written as JSON
 /// null whenever there was a body to parse.
 const Description = struct {
-    headers: http.Headers,
-    args: http.Params,
+    headers: HeadersJson,
+    args: ParamsJson,
     url: []const u8,
     origin: Origin,
     method: ?[]const u8 = null,
     data: ?[]const u8 = null,
-    form: ?http.Params = null,
+    form: ?ParamsJson = null,
     json: ?std.json.Value = null,
     files: ?struct {} = null,
     id: ?usize = null,
@@ -143,8 +205,8 @@ const Describe = struct {
 
 fn describe(req: *Request, res: *Response, opts: Describe) !Description {
     var desc: Description = .{
-        .headers = req.headers,
-        .args = req.query,
+        .headers = .{ .headers = req.headers },
+        .args = .{ .params = req.query },
         .url = try absoluteUrl(req, res),
         .origin = .{ .address = req.remote_address },
         .method = if (opts.with_method) req.method.name() else null,
@@ -152,7 +214,7 @@ fn describe(req: *Request, res: *Response, opts: Describe) !Description {
     };
     if (opts.body) |data| {
         desc.data = data;
-        desc.form = if (req.content_type == .form) (try req.formData()).* else .{};
+        desc.form = .{ .params = if (req.content_type == .form) (try req.formData()).* else .{} };
         // Present but null when the body was not JSON, which is what a
         // client checks to see whether its POST round-tripped.
         desc.json = parseJson(res.arena, req, data) orelse .null;
@@ -223,7 +285,7 @@ fn handleAnything(_: *App, req: *Request, res: *Response) !void {
 }
 
 fn handleHeaders(_: *App, req: *Request, res: *Response) !void {
-    try res.encode(.json, writeJson, .{ .headers = req.headers });
+    try res.encode(.json, writeJson, .{ .headers = HeadersJson{ .headers = req.headers } });
 }
 
 fn handleIp(_: *App, req: *Request, res: *Response) !void {
@@ -344,7 +406,7 @@ fn handleSse(_: *App, req: *Request, res: *Response) !void {
 }
 
 fn handleCookies(_: *App, req: *Request, res: *Response) !void {
-    try res.encode(.json, writeJson, .{ .cookies = req.cookies() });
+    try res.encode(.json, writeJson, .{ .cookies = CookiesJson{ .cookies = req.cookies() } });
 }
 
 fn handleCookiesSet(_: *App, req: *Request, res: *Response) !void {

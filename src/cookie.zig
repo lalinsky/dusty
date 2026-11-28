@@ -3,9 +3,6 @@
 // Copyright (c) 2024 Karl Seguin.
 
 const std = @import("std");
-const build_options = @import("build_options");
-const json_lib = if (build_options.json) @import("json") else struct {};
-const msgpack_lib = if (build_options.msgpack) @import("msgpack") else struct {};
 
 /// Cookie parser for reading cookies from a request.
 /// Lazily parses the Cookie header on demand.
@@ -66,44 +63,6 @@ pub const Cookie = struct {
             return null;
         }
     };
-
-    /// Encodes as a JSON object of name to value, for json.zig.
-    pub fn jsonWrite(self: Cookie, encoder: anytype) !void {
-        try encoder.beginObject();
-        var first = true;
-        var it = self.iterator();
-        while (it.next()) |entry| {
-            if (!first) try encoder.comma();
-            first = false;
-            try encoder.writeKey(entry.name);
-            try encoder.writeStringValue(entry.value);
-        }
-        try encoder.endObject();
-    }
-
-    /// The same as `jsonWrite`, for `std.json`.
-    pub fn jsonStringify(self: Cookie, jw: anytype) !void {
-        try jw.beginObject();
-        var it = self.iterator();
-        while (it.next()) |entry| {
-            try jw.objectField(entry.name);
-            try jw.write(entry.value);
-        }
-        try jw.endObject();
-    }
-
-    /// Encodes as a MessagePack map of name to value, for msgpack.zig.
-    pub fn msgpackWrite(self: Cookie, packer: anytype) !void {
-        var count: usize = 0;
-        var counting = self.iterator();
-        while (counting.next()) |_| count += 1;
-        try packer.writeMapHeader(count);
-        var it = self.iterator();
-        while (it.next()) |entry| {
-            try packer.writeString(entry.name);
-            try packer.writeString(entry.value);
-        }
-    }
 };
 
 /// Options for setting a cookie in a response.
@@ -305,19 +264,6 @@ test "serializeCookie: zero max_age deletes cookie" {
     try std.testing.expectEqualStrings("sess=abc; Max-Age=0", result);
 }
 
-/// Checks `jsonStringify`, and `jsonWrite` when json.zig is built in.
-fn expectCookieJson(expected: []const u8, header: []const u8) !void {
-    var buf: [512]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&buf);
-    try std.json.Stringify.value(Cookie{ .header = header }, .{}, &out);
-    try std.testing.expectEqualStrings(expected, out.buffered());
-    if (build_options.json) {
-        out = .fixed(&buf);
-        try json_lib.encode(Cookie{ .header = header }, &out);
-        try std.testing.expectEqualStrings(expected, out.buffered());
-    }
-}
-
 test "Cookie: iterator" {
     var it = (Cookie{ .header = "a=1; b=2;c=3" }).iterator();
     try std.testing.expectEqualStrings("a", it.next().?.name);
@@ -342,23 +288,4 @@ test "Cookie: iterator skips what get would never match" {
     try std.testing.expectEqualStrings("ok", entry.name);
     try std.testing.expectEqualStrings("1", entry.value);
     try std.testing.expectEqual(@as(?Cookie.Iterator.Entry, null), it.next());
-}
-
-test "Cookie: msgpackWrite" {
-    if (comptime !build_options.msgpack) return error.SkipZigTest;
-    var buf: [64]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&buf);
-    try msgpack_lib.encode(Cookie{ .header = "a=1; novalue; b=" }, &out);
-    try std.testing.expectEqualSlices(u8, &.{ 0x82, 0xa1, 'a', 0xa1, '1', 0xa1, 'b', 0xa0 }, out.buffered());
-}
-
-test "Cookie: JSON" {
-    try expectCookieJson(
-        \\{"a":"1","b":"2"}
-    , "a=1; b=2");
-    try expectCookieJson("{}", "");
-    // An empty value is a cookie; the name alone is not.
-    try expectCookieJson(
-        \\{"a":""}
-    , "a=");
 }

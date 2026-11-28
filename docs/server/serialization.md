@@ -63,9 +63,6 @@ the type, fails with `error.InvalidJson` or `error.InvalidMsgpack`, and the serv
 its own encoding, with json.zig's `jsonFormat` or `jsonWrite`, or msgpack.zig's `msgpackWrite`, so
 the type and Dusty agree on the version.
 
-`Headers`, `Params` and `Cookie` encode as objects in both formats. A header that appears more than
-once becomes an array.
-
 ## JSON or MessagePack
 
 A handler can pick the format from the request's `Accept` header:
@@ -125,8 +122,7 @@ fn updateUser(id: http.Path("id", u64), req: *http.Request, res: *http.Response)
 ```
 
 Unlike `req.json`, this doesn't look at the content type. Check `req.content_type == .json` if you
-care about it. `Headers`, `Params` and `Cookie` have `jsonStringify`, so they encode the same way
-with `std.json` as with json.zig.
+care about it.
 
 json.zig decodes into types, and has nothing like `std.json.Value`. For JSON of no fixed shape, use
 `std.json` this way even when json.zig is turned on.
