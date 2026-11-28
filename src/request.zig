@@ -321,8 +321,6 @@ pub const Request = struct {
         if (self.content_type != .json) return self.bodyFail(.unsupported_media_type, error.NotJson, null);
         return json_lib.decodeFromSliceLeaky(T, self.arena, b, .{}) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
-            // Decoded from a slice, whose reader cannot fail.
-            error.ReadFailed => unreachable,
             else => |e| return self.bodyFail(.bad_request, error.InvalidJson, @errorName(e)),
         };
     }
@@ -340,7 +338,7 @@ pub const Request = struct {
         if (!build_options.msgpack) @compileError("Request.msgpack needs the msgpack build option");
         const b = try self.body() orelse return null;
         if (self.content_type != .msgpack) return self.bodyFail(.unsupported_media_type, error.NotMsgpack, null);
-        return msgpack_lib.decodeFromSliceLeaky(T, self.arena, b) catch |err| switch (err) {
+        return msgpack_lib.decodeFromSliceLeaky(T, self.arena, b, .{}) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             else => |e| return self.bodyFail(.bad_request, error.InvalidMsgpack, @errorName(e)),
         };

@@ -38,13 +38,13 @@
             .lazy = true,
         },
         .json = .{
-            .url = "git+https://github.com/lalinsky/json.zig?ref=v0.2.0#9d3d4d951507a73732ae2f49275ad8fefd4a3cf8",
-            .hash = "json-0.2.0-XOh3KrE4AgCdShVOsbwBkMkH2H2oAHX_L3cPVQlU8bOE",
+            .url = "git+https://github.com/lalinsky/json.zig#7d1f630bd74ad16f71193efc18b260ad4df38fd9",
+            .hash = "json-0.2.0-XOh3KvaqAgBhKT4HAo75NEhHF7GpQh5awLl9pkUL0L88",
             .lazy = true,
         },
         .msgpack = .{
-            .url = "git+https://github.com/lalinsky/msgpack.zig?ref=v0.10.0#42fb39c08d859bc24bfc1798a8604ce0635b8a4a",
-            .hash = "msgpack-0.10.0-ZOu9PJ_mAgBPNCyrHsb4Un8aB2-0SGBZR1gWsg7EdV7R",
+            .url = "git+https://github.com/lalinsky/msgpack.zig#71542a60b75389caabcd8fd9f328fb1bc74898c7",
+            .hash = "msgpack-0.10.0-ZOu9PMMrAwDhpipYQRhX6TIkkYqBB6KitpvgwQASXQMH",
             .lazy = true,
         },
         .ztls = .{

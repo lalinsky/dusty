@@ -1976,7 +1976,7 @@ test "Server: what the client got wrong is answered by the server" {
     try expectClientErrors(true, &.{
         .{ "400", "400 Bad Request\n" },
         .{ "415", "415 Unsupported Media Type\n" },
-        .{ "400", "400 Bad Request: UnexpectedToken\n" },
+        .{ "400", "400 Bad Request: SyntaxError\n" },
         .{ "415", "415 Unsupported Media Type\n" },
         .{ "413", "413 Content Too Large\n" },
     });

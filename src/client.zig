@@ -884,11 +884,7 @@ pub const ClientResponse = struct {
     pub fn json(self: *ClientResponse, comptime T: type) !?T {
         if (!build_options.json) @compileError("ClientResponse.json needs the json build option");
         const b = try self.body() orelse return null;
-        return json_lib.decodeFromSliceLeaky(T, self.arena, b, .{}) catch |err| switch (err) {
-            // Decoded from a slice, whose reader cannot fail.
-            error.ReadFailed => unreachable,
-            else => |e| return e,
-        };
+        return try json_lib.decodeFromSliceLeaky(T, self.arena, b, .{});
     }
 
     /// Decodes the body as MessagePack into `T`, with msgpack.zig, into the
@@ -897,12 +893,7 @@ pub const ClientResponse = struct {
     pub fn msgpack(self: *ClientResponse, comptime T: type) !?T {
         if (!build_options.msgpack) @compileError("ClientResponse.msgpack needs the msgpack build option");
         const b = try self.body() orelse return null;
-        return msgpack_lib.decodeFromSliceLeaky(T, self.arena, b) catch |err| switch (err) {
-            // The body ended in the middle of a value, which is what `json`
-            // calls it too.
-            error.EndOfStream => return error.UnexpectedEndOfInput,
-            else => |e| return e,
-        };
+        return try msgpack_lib.decodeFromSliceLeaky(T, self.arena, b, .{});
     }
 
     /// The response body: transfer framing undone, and the content coding
