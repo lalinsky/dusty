@@ -13,7 +13,8 @@ const dusty_dep = b.dependency("dusty", .{
 });
 ```
 
-See [Build Options](../build-options.md) for how to use your own copy of either library.
+See [Build Options](../build-options.md) for how to use your own copy of either library. If you'd
+rather use `std.json`, you don't need either option, see [Using std.json](#using-stdjson).
 
 ## Encoding
 
@@ -102,8 +103,33 @@ the function's parameters apart by their types. It passes the `*std.Io.Writer` f
 value, and a `std.mem.Allocator` if the function takes one. So
 [serde.zig](https://github.com/OrlovEvgeny/serde.zig)'s `toWriter` works as it is.
 
-json.zig decodes into types, and has nothing like `std.json.Value`. For JSON of no fixed shape, parse
-`req.body()` with `std.json`.
+## Using std.json
+
+`std.json` works without any build option. Give `res.encode` a function that writes with it, and
+parse `req.body()` yourself:
+
+```zig
+fn writeJson(value: anytype, writer: *std.Io.Writer) !void {
+    try std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, writer);
+}
+
+fn updateUser(id: http.Path("id", u64), req: *http.Request, res: *http.Response) !void {
+    const body = try req.body() orelse return res.fail(.bad_request, .{ .message = "missing body" });
+    const input = std.json.parseFromSliceLeaky(UserInput, req.arena, body, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return res.fail(.bad_request, .{ .message = "invalid JSON" }),
+    };
+    const user = try saveUser(id.value, input);
+    try res.encode(.json, writeJson, user);
+}
+```
+
+Unlike `req.json`, this doesn't look at the content type. Check `req.content_type == .json` if you
+care about it. `Headers`, `Params` and `Cookie` have `jsonStringify`, so they encode the same way
+with `std.json` as with json.zig.
+
+json.zig decodes into types, and has nothing like `std.json.Value`. For JSON of no fixed shape, use
+`std.json` this way even when json.zig is turned on.
 
 ## Next Steps
 

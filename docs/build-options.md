@@ -59,7 +59,8 @@ them, and responses are sent uncompressed, even with `res.compress = true`.
 `json` builds in JSON bodies with [json.zig](https://github.com/lalinsky/json.zig), and `msgpack`
 MessagePack bodies with [msgpack.zig](https://github.com/lalinsky/msgpack.zig). Both are `none` by
 default. Set them to `bundled` to use the version Dusty is tested with. Without them, `req.json`,
-`res.json`, `req.msgpack` and `res.msgpack` don't compile. See [Serialization](server/serialization.md).
+`res.json`, `req.msgpack` and `res.msgpack` don't compile, but you can still use `std.json`. See
+[Serialization](server/serialization.md).
 
 With `custom`, Dusty uses a module you provide instead, which is useful when your program depends
 on json.zig or msgpack.zig itself and you want both to use the same copy:
