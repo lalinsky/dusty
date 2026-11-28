@@ -1,48 +1,40 @@
 # Serialization
 
-[`res.encode`](../../apidocs/#http.Response.encode) writes a value as the response body, using a
-serializer's function that writes to a `std.Io.Writer`. We recommend
-[json.zig](https://github.com/lalinsky/json.zig) for JSON and
-[msgpack.zig](https://github.com/lalinsky/msgpack.zig) for MessagePack. Both generate the code for
-your types at compile time.
-
-Add them to the project:
-
-```sh
-$ zig fetch --save "git+https://github.com/lalinsky/json.zig#v0.2.0"
-$ zig fetch --save "git+https://github.com/lalinsky/msgpack.zig#v0.10.0"
-```
-
-And import the modules in `build.zig`, the same way as Dusty:
+Dusty reads and writes JSON bodies with [json.zig](https://github.com/lalinsky/json.zig), and
+MessagePack bodies with [msgpack.zig](https://github.com/lalinsky/msgpack.zig). Both generate the
+code for your types at compile time. They are optional, so turn them on in `build.zig`:
 
 ```zig
-const json = b.dependency("json", .{ .target = target, .optimize = optimize });
-exe.root_module.addImport("json", json.module("json"));
-
-const msgpack = b.dependency("msgpack", .{ .target = target, .optimize = optimize });
-exe.root_module.addImport("msgpack", msgpack.module("msgpack"));
+const dusty_dep = b.dependency("dusty", .{
+    .target = target,
+    .optimize = optimize,
+    .json = .bundled,
+    .msgpack = .bundled,
+});
 ```
+
+See [Build Options](../build-options.md) for how to use your own copy of either library.
 
 ## Encoding
 
-This handler from [examples/todo](https://github.com/lalinsky/dusty/tree/main/examples/todo) sends
-the list of to-dos as JSON:
+`res.json` sets the body to a value encoded as JSON, and `res.msgpack` as MessagePack:
 
 ```zig
---8<-- "examples/todo/src/main.zig:api"
+fn getUser(id: http.Path("id", u64), res: *http.Response) !void {
+    const user = try loadUser(id.value);
+    try res.json(user, .{});
+}
 ```
 
-The first argument is the content type, then the encode function, then the value. `res.encode` tells
-the function's parameters apart by their types. It passes the `*std.Io.Writer` for the body, the
-value, and a `std.mem.Allocator` if the function takes one. json.zig's and msgpack.zig's `encode`
-work as they are. So does [serde.zig](https://github.com/OrlovEvgeny/serde.zig)'s `toWriter`.
+The second argument to `res.json` is json.zig's encode options. Optional fields that are null are
+left out of the JSON. `res.msgpack` sends the body as `application/vnd.msgpack`.
 
 If encoding fails, what it wrote is thrown away. The handler can still send something else.
 
 ## Decoding
 
-To decode a JSON body, pass it to json.zig's `decodeFromSliceLeaky` with `req.arena` as the
-allocator:
+`req.json(T)` and `req.msgpack(T)` decode the body into a `T`, and return null when there is no
+body. The value is allocated from the request arena.
 
 ```zig
 const UserInput = struct {
@@ -51,21 +43,25 @@ const UserInput = struct {
 };
 
 fn updateUser(id: http.Path("id", u64), req: *http.Request, res: *http.Response) !void {
-    const body = try req.body() orelse "";
-    const input = json.decodeFromSliceLeaky(UserInput, req.arena, body, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => {
-            res.status = .bad_request;
-            return res.print(.text, "Invalid JSON: {t}\n", .{err});
-        },
-    };
+    const input = try req.json(UserInput) orelse return res.fail(.bad_request, .{ .message = "missing body" });
     const user = try saveUser(id.value, input);
-    try res.encode(.json, json.encode, user);
+    try res.json(user, .{});
 }
 ```
 
-A body that isn't valid JSON, or doesn't match the type, gets a 400 with the reason. Unknown fields
-are rejected by default. The json.zig documentation shows how to skip them.
+A body sent with a different content type fails with `error.NotJson` or `error.NotMsgpack`, and the
+server answers with a 415. A body that doesn't decode, or doesn't match the type, fails with
+`error.InvalidJson` or `error.InvalidMsgpack`, and the server answers with a 400. Unknown fields are
+rejected by default. The json.zig documentation shows how to skip them.
+
+## Custom Encoding
+
+`http.json` and `http.msgpack` are the libraries Dusty was built with. Use them when a type shapes
+its own encoding, with json.zig's `jsonFormat` or `jsonWrite`, or msgpack.zig's `msgpackWrite`, so
+the type and Dusty agree on the version.
+
+`Headers`, `Params` and `Cookie` encode as objects in both formats. A header that appears more than
+once becomes an array.
 
 ## JSON or MessagePack
 
@@ -80,20 +76,31 @@ fn getUser(
     const user = try loadUser(id.value);
     const wants_msgpack = std.mem.indexOf(u8, accept.value orelse "", "msgpack") != null;
     if (wants_msgpack) {
-        try res.encode(.msgpack, msgpack.encode, user);
+        try res.msgpack(user);
     } else {
-        try res.encode(.json, json.encode, user);
+        try res.json(user, .{});
     }
 }
 ```
 
-`.msgpack` sends the body as `application/vnd.msgpack`.
+## Other Serializers
 
-## std.json
+[`res.encode`](../../apidocs/#http.Response.encode) writes a value as the body with any serializer's
+function that writes to a `std.Io.Writer`. This handler from
+[examples/todo](https://github.com/lalinsky/dusty/tree/main/examples/todo) sends the list of to-dos
+with json.zig's `encode`:
 
-`res.json(value, .{})` and `req.json(T)` use `std.json`, so they work without another dependency.
-They also work with `std.json.Value`, which json.zig doesn't have. json.zig is much faster,
-especially at decoding. Unlike `std.json`, it leaves out optional fields that are null.
+```zig
+--8<-- "examples/todo/src/main.zig:api"
+```
+
+The first argument is the content type, then the encode function, then the value. `res.encode` tells
+the function's parameters apart by their types. It passes the `*std.Io.Writer` for the body, the
+value, and a `std.mem.Allocator` if the function takes one. So
+[serde.zig](https://github.com/OrlovEvgeny/serde.zig)'s `toWriter` works as it is.
+
+json.zig decodes into types, and has nothing like `std.json.Value`. For JSON of no fixed shape, parse
+`req.body()` with `std.json`.
 
 ## Next Steps
 

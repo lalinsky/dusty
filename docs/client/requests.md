@@ -37,7 +37,9 @@ The second argument to `fetch` sets the method, the headers and the body:
 so check the status yourself.
 
 To send JSON, encode it with [json.zig](../server/serialization.md) or `std.json` into a buffer
-first, and pass that as the body.
+first, and pass that as the body. With the `json` [build option](../build-options.md),
+`response.json(T)` decodes a JSON response into a `T`, and `response.msgpack(T)` does the same for
+MessagePack with the `msgpack` option.
 
 ## Query Strings
 

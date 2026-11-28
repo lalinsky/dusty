@@ -1917,7 +1917,7 @@ const ClientErrorApp = struct {
     }
 
     fn json(req: *dusty.Request) !void {
-        _ = try req.jsonValue();
+        _ = try req.json(struct {});
     }
 
     fn form(req: *dusty.Request) !void {
@@ -1972,16 +1972,18 @@ fn expectClientErrors(answer_client_errors: bool, want: []const [2][]const u8) !
 }
 
 test "Server: what the client got wrong is answered by the server" {
+    if (comptime !@import("build_options").json) return error.SkipZigTest;
     try expectClientErrors(true, &.{
         .{ "400", "400 Bad Request\n" },
         .{ "415", "415 Unsupported Media Type\n" },
-        .{ "400", "400 Bad Request: SyntaxError\n" },
+        .{ "400", "400 Bad Request: UnexpectedToken\n" },
         .{ "415", "415 Unsupported Media Type\n" },
         .{ "413", "413 Content Too Large\n" },
     });
 }
 
 test "Server: with answer_client_errors off, uncaughtError answers what the client got wrong" {
+    if (comptime !@import("build_options").json) return error.SkipZigTest;
     try expectClientErrors(false, &.{
         .{ "400", "app 400 InvalidValue" },
         .{ "415", "app 415 NotJson" },

@@ -67,13 +67,13 @@ with a 400.
 
 ## JSON
 
-`req.json(T)` parses the body with `std.json`, and returns null when there is no body. A body has
-to be sent as `application/json`, or as an `application/...+json` type such as
-`application/problem+json`. Otherwise it fails with `error.NotJson`, and the server answers with a
-415. That keeps a page on another site from posting JSON to your endpoints, because a browser
-sends a form or `text/plain` across sites without a CORS preflight. A body that doesn't parse
-fails with `error.InvalidJson`, and the server answers with a 400 that names the `std.json` error.
-[Serialization](serialization.md) shows how to decode it with json.zig, which is faster.
+`req.json(T)` decodes the body with json.zig, and returns null when there is no body. It needs the
+`json` [build option](../build-options.md). A body has to be sent as `application/json`, or as an
+`application/...+json` type such as `application/problem+json`. Otherwise it fails with
+`error.NotJson`, and the server answers with a 415. That keeps a page on another site from posting
+JSON to your endpoints, because a browser sends a form or `text/plain` across sites without a CORS
+preflight. A body that doesn't decode fails with `error.InvalidJson`, and the server answers with a
+400 that names the json.zig error. [Serialization](serialization.md) covers MessagePack too.
 
 ## Cookies
 

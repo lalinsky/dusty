@@ -11,6 +11,9 @@ const Listener = @import("config.zig").Listener;
 const body_read_reserve = @import("config.zig").body_read_reserve;
 const Response = @import("response.zig").Response;
 pub const Cookie = @import("cookie.zig").Cookie;
+const build_options = @import("build_options");
+const json_lib = if (build_options.json) @import("json") else struct {};
+const msgpack_lib = if (build_options.msgpack) @import("msgpack") else struct {};
 
 const placeholder_listener: Listener = .{ .address = .{ .ip = .{ .ip4 = .unspecified(0) } } };
 
@@ -305,52 +308,66 @@ pub const Request = struct {
         };
     }
 
-    /// Parse body as JSON into type T, with `std.json`. json.zig is
-    /// considerably faster for types known at compile time.
+    /// Decodes the body as JSON into `T`, with json.zig, into the request
+    /// arena. Null when there is no body. Needs the `json` build option.
     ///
     /// A body has to say it is JSON: `application/json` or
     /// `application/*+json`. Otherwise this fails with `error.NotJson`,
-    /// answered with a 415, and a body that does not parse with
+    /// answered with a 415, and a body that does not decode with
     /// `error.InvalidJson`, answered with a 400 whose message names the
-    /// `std.json` error.
+    /// json.zig error.
     pub fn json(self: *Request, comptime T: type) !?T {
-        const b = try self.jsonBody() orelse return null;
-        return std.json.parseFromSliceLeaky(T, self.arena, b, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return err,
+        if (!build_options.json) @compileError("Request.json needs the json build option");
+        const b = try self.body() orelse return null;
+        if (!self.isJson()) return self.bodyFail(.unsupported_media_type, error.NotJson, null);
+        return json_lib.decodeFromSliceLeaky(T, self.arena, b, .{}) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            // Decoded from a slice, whose reader cannot fail.
+            error.ReadFailed => unreachable,
             else => |e| return self.bodyFail(.bad_request, error.InvalidJson, @errorName(e)),
         };
     }
 
-    /// Parse body as a generic JSON value, like `json`.
-    pub fn jsonValue(self: *Request) !?std.json.Value {
-        return self.json(std.json.Value);
-    }
-
-    /// Parse body as a JSON object, like `json`. Null when it is something
-    /// else.
-    pub fn jsonObject(self: *Request) !?std.json.ObjectMap {
-        const value = try self.jsonValue() orelse return null;
-        switch (value) {
-            .object => |o| return o,
-            else => return null,
-        }
-    }
-
-    fn jsonBody(self: *Request) !?[]const u8 {
+    /// Decodes the body as MessagePack into `T`, with msgpack.zig, into the
+    /// request arena. Null when there is no body. Needs the `msgpack` build
+    /// option.
+    ///
+    /// A body has to say it is MessagePack: `application/vnd.msgpack`,
+    /// `application/msgpack` or `application/x-msgpack`. Otherwise this
+    /// fails with `error.NotMsgpack`, answered with a 415, and a body that
+    /// does not decode with `error.InvalidMsgpack`, answered with a 400
+    /// whose message names the msgpack.zig error.
+    pub fn msgpack(self: *Request, comptime T: type) !?T {
+        if (!build_options.msgpack) @compileError("Request.msgpack needs the msgpack build option");
         const b = try self.body() orelse return null;
-        if (!self.isJson()) return self.bodyFail(.unsupported_media_type, error.NotJson, null);
-        return b;
+        if (!self.isMsgpack()) return self.bodyFail(.unsupported_media_type, error.NotMsgpack, null);
+        return msgpack_lib.decodeFromSliceLeaky(T, self.arena, b) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            else => |e| return self.bodyFail(.bad_request, error.InvalidMsgpack, @errorName(e)),
+        };
     }
 
     fn isJson(self: *const Request) bool {
         if (self.content_type == .json) return true;
-        const value = self.headers.get("Content-Type") orelse return false;
-        const end = std.mem.indexOfScalar(u8, value, ';') orelse value.len;
-        const media_type = std.mem.trim(u8, value[0..end], " \t");
+        const media_type = self.mediaType() orelse return false;
         if (std.ascii.eqlIgnoreCase(media_type, "application/json")) return true;
         return media_type.len > "application/+json".len and
             std.ascii.startsWithIgnoreCase(media_type, "application/") and
             std.ascii.endsWithIgnoreCase(media_type, "+json");
+    }
+
+    fn isMsgpack(self: *const Request) bool {
+        if (self.content_type == .msgpack) return true;
+        const media_type = self.mediaType() orelse return false;
+        return std.ascii.eqlIgnoreCase(media_type, "application/msgpack") or
+            std.ascii.eqlIgnoreCase(media_type, "application/x-msgpack");
+    }
+
+    /// The `Content-Type` without its parameters.
+    fn mediaType(self: *const Request) ?[]const u8 {
+        const value = self.headers.get("Content-Type") orelse return null;
+        const end = std.mem.indexOfScalar(u8, value, ';') orelse value.len;
+        return std.mem.trim(u8, value[0..end], " \t");
     }
 
     /// Records what the client got wrong as the response's `failure`, and
@@ -996,9 +1013,21 @@ test "Request: no std.Io.Reader sentinel escapes the body-reading API" {
             return @typeInfo(@typeInfo(@TypeOf(func)).@"fn".return_type.?).error_union.error_set;
         }
     }.f;
+    // `json` and `msgpack` are generic, so an instance of each stands in.
+    const json_errors = if (build_options.json) ErrorSetOf(struct {
+        fn f(r: *Request) !?u8 {
+            return r.json(u8);
+        }
+    }.f) else error{};
+    const msgpack_errors = if (build_options.msgpack) ErrorSetOf(struct {
+        fn f(r: *Request) !?u8 {
+            return r.msgpack(u8);
+        }
+    }.f) else error{};
     inline for (.{
         ErrorSetOf(Request.body),
-        ErrorSetOf(Request.jsonValue),
+        json_errors,
+        msgpack_errors,
         ErrorSetOf(Request.formData),
         ErrorSetOf(Request.multiFormData),
         // The wrapper a streaming caller resolves through, not just the
@@ -1060,6 +1089,64 @@ test "Request.body: built without zlib, a coded body is refused" {
     try parseHeaders(&reader, &parser);
 
     try std.testing.expectError(error.UnsupportedContentEncoding, req.body());
+}
+
+test "Request.json: decodes the body into a type" {
+    if (comptime !build_options.json) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const body = "{\"name\":\"Ann\",\"age\":30}";
+    const raw_request = std.fmt.comptimePrint("POST /test HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{body.len}) ++ body;
+    var reader = try fixedMessageReader(arena.allocator(), raw_request);
+
+    var req: Request = .{
+        .arena = arena.allocator(),
+        .transport = .{ .reader = &reader, .writer = undefined },
+        .parser = undefined,
+    };
+    var parser: RequestParser = undefined;
+    try parser.init(&req);
+    defer parser.deinit();
+    req.parser = &parser;
+    try parseHeaders(&reader, &parser);
+
+    const User = struct { name: []const u8, age: u32 };
+    const user = (try req.json(User)).?;
+    try std.testing.expectEqualStrings("Ann", user.name);
+    try std.testing.expectEqual(30, user.age);
+}
+
+test "Request.msgpack: decodes the body into a type, and a truncated one fails" {
+    if (comptime !build_options.msgpack) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const User = struct { name: []const u8, age: u32 };
+    // {"name": "Ann", "age": 30}
+    const body = "\x82\xa4name\xa3Ann\xa3age\x1e";
+    inline for (.{ body, body[0 .. body.len - 1] }, 0..) |b, i| {
+        const raw_request = std.fmt.comptimePrint("POST /test HTTP/1.1\r\nHost: x\r\nContent-Type: application/vnd.msgpack\r\nContent-Length: {d}\r\n\r\n", .{b.len}) ++ b;
+        var reader = try fixedMessageReader(arena.allocator(), raw_request);
+        var req: Request = .{
+            .arena = arena.allocator(),
+            .transport = .{ .reader = &reader, .writer = undefined },
+            .parser = undefined,
+        };
+        var parser: RequestParser = undefined;
+        try parser.init(&req);
+        defer parser.deinit();
+        req.parser = &parser;
+        try parseHeaders(&reader, &parser);
+
+        if (i == 0) {
+            const user = (try req.msgpack(User)).?;
+            try std.testing.expectEqualStrings("Ann", user.name);
+            try std.testing.expectEqual(30, user.age);
+        } else {
+            try std.testing.expectError(error.InvalidMsgpack, req.msgpack(User));
+        }
+    }
 }
 
 test "Request.body: a gzip request body is decoded" {
@@ -1377,7 +1464,9 @@ test "Request.body: a body read that failed before it started can be asked for a
     // assert on a request a peer chose the encoding for.
     try std.testing.expectError(error.UnsupportedContentEncoding, req.body());
     try std.testing.expectError(error.UnsupportedContentEncoding, req.body());
-    try std.testing.expectError(error.UnsupportedContentEncoding, req.jsonValue());
+    if (comptime build_options.json) {
+        try std.testing.expectError(error.UnsupportedContentEncoding, req.json(u8));
+    }
 }
 
 test "Request: a streaming read resolves through the reader it hands out" {
@@ -1536,6 +1625,24 @@ test "Request.cookies: parse cookies from header" {
     try std.testing.expectEqualStrings("abc123", cookies.get("session").?);
     try std.testing.expectEqualStrings("john", cookies.get("user").?);
     try std.testing.expectEqual(null, cookies.get("missing"));
+}
+
+test "Request.msgpack: takes only MessagePack media types" {
+    const cases = [_]struct { []const u8, bool }{
+        .{ "application/vnd.msgpack", true },
+        .{ "application/msgpack; charset=binary", true },
+        .{ "Application/X-MsgPack", true },
+        .{ "application/json", false },
+        .{ "text/plain", false },
+    };
+    for (cases) |c| {
+        var req: Request = .{ .arena = undefined, .transport = undefined, .parser = undefined };
+        req.headers = try .init(std.testing.allocator, 1);
+        defer req.headers.deinit(std.testing.allocator);
+        try req.headers.put("Content-Type", c[0]);
+        req.content_type = http.ContentType.fromContentType(c[0]);
+        try std.testing.expectEqual(c[1], req.isMsgpack());
+    }
 }
 
 test "Request.json: takes only JSON media types" {

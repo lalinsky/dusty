@@ -1,4 +1,7 @@
 const std = @import("std");
+const build_options = @import("build_options");
+const json_lib = if (build_options.json) @import("json") else struct {};
+const msgpack_lib = if (build_options.msgpack) @import("msgpack") else struct {};
 
 const c = @import("llhttp");
 
@@ -343,14 +346,40 @@ pub const Headers = struct {
         return null;
     }
 
-    /// Serializes as a JSON object. HTTP lets a name appear more than
-    /// once and a JSON object cannot hold the same key twice, so those
-    /// become an array rather than a repeated key that a parser would
+    /// Encodes as a JSON object, for json.zig. HTTP lets a name appear
+    /// more than once and a JSON object cannot hold the same key twice, so
+    /// those become an array rather than a repeated key that a parser would
     /// silently reduce to whichever copy it saw last.
+    pub fn jsonWrite(self: Headers, encoder: anytype) !void {
+        try encoder.beginObject();
+        var first = true;
+        for (self.keys[0..self.len], self.hashes[0..self.len], 0..) |name, h, i| {
+            // Later copies are written with the first, so skip them here.
+            if (self.find(name, h, 0).? != i) continue;
+            if (!first) try encoder.comma();
+            first = false;
+
+            try encoder.writeKey(name);
+            const second = self.find(name, h, i + 1) orelse {
+                try encoder.writeStringValue(self.values[i]);
+                continue;
+            };
+            try encoder.beginArray();
+            try encoder.writeStringValue(self.values[i]);
+            var next: ?usize = second;
+            while (next) |j| : (next = self.find(name, h, j + 1)) {
+                try encoder.comma();
+                try encoder.writeStringValue(self.values[j]);
+            }
+            try encoder.endArray();
+        }
+        try encoder.endObject();
+    }
+
+    /// The same as `jsonWrite`, for `std.json`.
     pub fn jsonStringify(self: Headers, jw: anytype) !void {
         try jw.beginObject();
         for (self.keys[0..self.len], self.hashes[0..self.len], 0..) |name, h, i| {
-            // Later copies are written with the first, so skip them here.
             if (self.find(name, h, 0).? != i) continue;
 
             try jw.objectField(name);
@@ -367,6 +396,34 @@ pub const Headers = struct {
             try jw.endArray();
         }
         try jw.endObject();
+    }
+
+    /// Encodes as a MessagePack map, for msgpack.zig, with a repeated name
+    /// grouped into an array as `jsonWrite` does.
+    pub fn msgpackWrite(self: Headers, packer: anytype) !void {
+        var names: usize = 0;
+        for (self.keys[0..self.len], self.hashes[0..self.len], 0..) |name, h, i| {
+            if (self.find(name, h, 0).? == i) names += 1;
+        }
+        try packer.writeMapHeader(names);
+        for (self.keys[0..self.len], self.hashes[0..self.len], 0..) |name, h, i| {
+            if (self.find(name, h, 0).? != i) continue;
+
+            try packer.writeString(name);
+            const second = self.find(name, h, i + 1) orelse {
+                try packer.writeString(self.values[i]);
+                continue;
+            };
+            var copies: usize = 2;
+            var next = self.find(name, h, second + 1);
+            while (next) |j| : (next = self.find(name, h, j + 1)) copies += 1;
+            try packer.writeArrayHeader(copies);
+            try packer.writeString(self.values[i]);
+            next = second;
+            while (next) |j| : (next = self.find(name, h, j + 1)) {
+                try packer.writeString(self.values[j]);
+            }
+        }
     }
 
     pub fn iterator(self: *const Headers) Iterator {
@@ -468,8 +525,19 @@ pub const Params = struct {
         return .{ .entries = self.entries() };
     }
 
-    /// Serializes as a JSON object. Keys are unique here, so unlike
-    /// `Headers` every value is a plain string.
+    /// Encodes as a JSON object, for json.zig. Keys are unique here, so
+    /// unlike `Headers` every value is a plain string.
+    pub fn jsonWrite(self: Params, encoder: anytype) !void {
+        try encoder.beginObject();
+        for (self.entries(), 0..) |entry, i| {
+            if (i > 0) try encoder.comma();
+            try encoder.writeKey(entry.key);
+            try encoder.writeStringValue(entry.value);
+        }
+        try encoder.endObject();
+    }
+
+    /// The same as `jsonWrite`, for `std.json`.
     pub fn jsonStringify(self: Params, jw: anytype) !void {
         try jw.beginObject();
         for (self.entries()) |entry| {
@@ -477,6 +545,15 @@ pub const Params = struct {
             try jw.write(entry.value);
         }
         try jw.endObject();
+    }
+
+    /// Encodes as a MessagePack map of strings, for msgpack.zig.
+    pub fn msgpackWrite(self: Params, packer: anytype) !void {
+        try packer.writeMapHeader(self.len);
+        for (self.entries()) |entry| {
+            try packer.writeString(entry.key);
+            try packer.writeString(entry.value);
+        }
     }
 
     /// Yields the same `Entry` shape as `Headers.Iterator`, so a loop over
@@ -978,14 +1055,27 @@ test "Headers: remove compacts so later entries stay reachable" {
     try std.testing.expectEqualStrings("C", it.next().?.key);
     try std.testing.expectEqual(@as(?Headers.Iterator.Entry, null), it.next());
 }
+/// Checks `jsonStringify`, and `jsonWrite` when json.zig is built in.
 fn expectJson(expected: []const u8, value: anytype) !void {
     var buf: [512]u8 = undefined;
     var out: std.Io.Writer = .fixed(&buf);
     try std.json.Stringify.value(value, .{}, &out);
     try std.testing.expectEqualStrings(expected, out.buffered());
+    if (build_options.json) {
+        out = .fixed(&buf);
+        try json_lib.encode(value, &out);
+        try std.testing.expectEqualStrings(expected, out.buffered());
+    }
 }
 
-test "Headers: jsonStringify" {
+fn expectMsgpack(expected: []const u8, value: anytype) !void {
+    var buf: [512]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    try msgpack_lib.encode(value, &out);
+    try std.testing.expectEqualSlices(u8, expected, out.buffered());
+}
+
+test "Headers: JSON" {
     var headers = try Headers.init(std.testing.allocator, 8);
     defer headers.deinit(std.testing.allocator);
 
@@ -996,7 +1086,7 @@ test "Headers: jsonStringify" {
     , headers);
 }
 
-test "Headers: jsonStringify groups a repeated name into an array" {
+test "Headers: JSON groups a repeated name into an array" {
     var headers = try Headers.init(std.testing.allocator, 8);
     defer headers.deinit(std.testing.allocator);
 
@@ -1011,7 +1101,7 @@ test "Headers: jsonStringify groups a repeated name into an array" {
     , headers);
 }
 
-test "Headers: jsonStringify groups case-insensitively" {
+test "Headers: JSON groups case-insensitively" {
     var headers = try Headers.init(std.testing.allocator, 8);
     defer headers.deinit(std.testing.allocator);
 
@@ -1022,7 +1112,7 @@ test "Headers: jsonStringify groups case-insensitively" {
     , headers);
 }
 
-test "Headers: jsonStringify escapes names and values" {
+test "Headers: JSON escapes names and values" {
     var headers = try Headers.init(std.testing.allocator, 8);
     defer headers.deinit(std.testing.allocator);
 
@@ -1032,12 +1122,47 @@ test "Headers: jsonStringify escapes names and values" {
     , headers);
 }
 
-test "Headers: jsonStringify of an empty map" {
+test "Headers: JSON of an empty map" {
     const headers: Headers = .{};
     try expectJson("{}", headers);
 }
 
-test "Params: jsonStringify" {
+test "Headers: msgpackWrite groups a repeated name into an array" {
+    if (comptime !build_options.msgpack) return error.SkipZigTest;
+    var headers = try Headers.init(std.testing.allocator, 8);
+    defer headers.deinit(std.testing.allocator);
+
+    try headers.add("Host", "a.b");
+    try headers.add("X-Tag", "a");
+    try headers.add("x-tag", "b");
+    try expectMsgpack(&.{
+        0x82, // map of 2
+        0xa4,
+        'H',
+        'o',
+        's',
+        't',
+        0xa3,
+        'a',
+        '.',
+        'b',
+        0xa5, 'X', '-', 'T', 'a', 'g', 0x92, 0xa1, 'a', 0xa1, 'b', // array of 2
+    }, headers);
+
+    const empty: Headers = .{};
+    try expectMsgpack(&.{0x80}, empty);
+}
+
+test "Params: msgpackWrite" {
+    if (comptime !build_options.msgpack) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var params: Params = .{};
+    try params.put(arena.allocator(), "a", "1");
+    try expectMsgpack(&.{ 0x81, 0xa1, 'a', 0xa1, '1' }, params);
+}
+
+test "Params: JSON" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var params: Params = .{};

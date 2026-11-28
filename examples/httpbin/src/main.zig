@@ -66,10 +66,16 @@ const App = struct {
 /// plain-text fallback needs no allocation at all.
 fn fail(res: *Response, status: http.Status, comptime message: []const u8) void {
     res.status = status;
-    res.json(.{ .@"error" = message, .status = @intFromEnum(status) }, .{}) catch {
+    res.encode(.json, writeJson, .{ .@"error" = message, .status = @intFromEnum(status) }) catch {
         res.content_type = .text;
         res.body = message ++ "\n";
     };
+}
+
+/// Writes `value` as JSON with `std.json`, for `res.encode`. Null
+/// optional fields are left out, as httpbin does.
+fn writeJson(value: anytype, writer: *std.Io.Writer) !void {
+    try std.json.Stringify.value(value, Description.options, writer);
 }
 
 /// An address without its port, which is the origin httpbin reports.
@@ -188,7 +194,7 @@ fn handleIndex(_: *App, _: *Request, res: *Response) !void {
 }
 
 fn handleGet(_: *App, req: *Request, res: *Response) !void {
-    try res.json(try describe(req, res, .{}), Description.options);
+    try res.encode(.json, writeJson, try describe(req, res, .{}));
 }
 
 /// Shared by the methods that carry a body: post, put, patch, delete.
@@ -206,7 +212,7 @@ fn sendDescription(req: *Request, res: *Response, with_method: bool) !void {
         error.InvalidForm => return fail(res, .bad_request, "Invalid form body"),
         else => |e| return e,
     };
-    try res.json(desc, Description.options);
+    try res.encode(.json, writeJson, desc);
 }
 
 /// Answers whatever the request method was. Unlike the others this always
@@ -217,15 +223,15 @@ fn handleAnything(_: *App, req: *Request, res: *Response) !void {
 }
 
 fn handleHeaders(_: *App, req: *Request, res: *Response) !void {
-    try res.json(.{ .headers = req.headers }, .{});
+    try res.encode(.json, writeJson, .{ .headers = req.headers });
 }
 
 fn handleIp(_: *App, req: *Request, res: *Response) !void {
-    try res.json(.{ .origin = Origin{ .address = req.remote_address } }, .{});
+    try res.encode(.json, writeJson, .{ .origin = Origin{ .address = req.remote_address } });
 }
 
 fn handleUserAgent(_: *App, req: *Request, res: *Response) !void {
-    try res.json(.{ .user_agent = req.headers.get("User-Agent") orelse "" }, .{});
+    try res.encode(.json, writeJson, .{ .user_agent = req.headers.get("User-Agent") orelse "" });
 }
 
 fn handleStatus(_: *App, req: *Request, res: *Response) !void {
@@ -338,7 +344,7 @@ fn handleSse(_: *App, req: *Request, res: *Response) !void {
 }
 
 fn handleCookies(_: *App, req: *Request, res: *Response) !void {
-    try res.json(.{ .cookies = req.cookies() }, .{});
+    try res.encode(.json, writeJson, .{ .cookies = req.cookies() });
 }
 
 fn handleCookiesSet(_: *App, req: *Request, res: *Response) !void {
