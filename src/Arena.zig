@@ -38,6 +38,11 @@ capacity: usize = 0,
 last_size: usize = 0,
 /// The smallest buffer the arena takes from the child allocator.
 min_buffer_size: usize = 4096,
+/// A new buffer is not sized past this, unless the allocation alone needs
+/// more. Set it to the limit the arena is reset with: a buffer that grew
+/// past that limit is freed at every reset, so a request that needs a
+/// little more than the kept buffer would take a new one each time.
+buffer_limit: usize = std.math.maxInt(usize),
 bins: [bin_count]?*Hole = @splat(null),
 /// A bit for each bin that has holes.
 mask: Mask = 0,
@@ -330,7 +335,8 @@ fn allocLarge(self: *Arena, n: usize, alignment: Alignment, ra: usize) ?[*]u8 {
 fn grow(self: *Arena, need: usize, ra: usize) bool {
     const own = std.math.add(usize, need, @sizeOf(Buf)) catch return false;
     const sum = std.math.add(usize, self.last_size, own) catch return false;
-    const size = @max(self.min_buffer_size, std.math.add(usize, sum, sum / 2) catch sum);
+    var size = @max(self.min_buffer_size, std.math.add(usize, sum, sum / 2) catch sum);
+    if (size > self.buffer_limit and own <= self.buffer_limit) size = self.buffer_limit;
     const raw = self.newBuf(size, ra) orelse return false;
     self.pushHole(self.lcur, self.lend - self.lcur);
     self.lcur = @intFromPtr(raw) + @sizeOf(Buf);
@@ -610,4 +616,25 @@ test "retain_capacity finds a large hole wherever it is on the list" {
         capacity = arena.queryCapacity();
         arena.reset(.retain_capacity);
     }
+}
+
+test "buffer_limit keeps a new buffer within what reset retains" {
+    const limit = 64 * 1024;
+    var arena: Arena = .init(std.testing.allocator);
+    defer arena.deinit();
+    arena.buffer_limit = limit;
+    const a = arena.allocator();
+
+    // The second allocation does not fit in the first buffer, and half
+    // again as much as both together would be past the limit.
+    for (0..3) |_| {
+        _ = try a.alloc(u8, 40 * 1024);
+        _ = try a.alloc(u8, 30 * 1024);
+        arena.reset(.{ .retain_with_limit = limit });
+        try std.testing.expectEqual(limit, arena.queryCapacity());
+    }
+
+    // An allocation larger than the limit still gets its buffer.
+    _ = try a.alloc(u8, 100 * 1024);
+    try std.testing.expect(arena.queryCapacity() > 100 * 1024);
 }
