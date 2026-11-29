@@ -1,0 +1,15 @@
+.{
+    .name = .arena_bench,
+    .version = "0.0.0",
+    .fingerprint = 0xab1732986f2e1624,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .dusty = .{ .path = "../.." },
+        .pg = .{
+            .url = "git+https://github.com/lalinsky/pg.zig?ref=v2026.11.14.0#269084176288f9a439141b5d76d159c5066db689",
+            .hash = "pg-0.0.0-Wp_7gThpBwCVmFFQ1a1vs6zK3MByN2KZgFLKRjD257tE",
+            .lazy = true,
+        },
+    },
+    .paths = .{""},
+}
