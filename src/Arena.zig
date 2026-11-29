@@ -28,6 +28,15 @@ end: usize = 0,
 /// The large region.
 lcur: usize = 0,
 lend: usize = 0,
+/// Where the large region started and ended when it became one, to tell
+/// how much of it was taken.
+lbeg: usize = 0,
+lfin: usize = 0,
+/// Taken from earlier large regions since the last reset.
+used: usize = 0,
+/// The most taken from large regions by a request lately, going down by
+/// a sixteenth with every reset that took less.
+recent: usize = 0,
 /// The caller's buffer, from `initBuffer`.
 fixed: []u8 = &.{},
 buffers: ?*Buf = null,
@@ -70,6 +79,9 @@ pub const ResetMode = union(enum) {
     /// bytes, on top of what it was initialized with, and gives the rest
     /// back. A buffer grows from the previous one, so the largest holds
     /// what the others did, and the next request like the last fits in it.
+    ///
+    /// A buffer much larger than what the requests since took is given
+    /// back too, so one large request doesn't keep its memory for good.
     retain_with_limit: usize,
 };
 
@@ -111,10 +123,15 @@ pub fn reset(self: *Arena, mode: ResetMode) void {
         },
         .retain_capacity => {},
         .retain_with_limit => |limit| {
+            const taken = self.used + self.largeTaken();
+            self.recent = @max(taken, self.recent - self.recent / 16);
+            // A buffer can be several times what was taken from it, as each
+            // one grows from the last.
+            const fits = @min(limit, @max(self.recent *| 4, self.min_buffer_size));
             var largest: ?*Buf = null;
             var it = self.buffers;
             while (it) |b| : (it = b.next) {
-                if (b == self.initial or b.len > limit) continue;
+                if (b == self.initial or b.len > fits) continue;
                 if (largest == null or b.len > largest.?.len) largest = b;
             }
             self.freeBuffers(self.initial, largest);
@@ -202,6 +219,9 @@ fn startOver(self: *Arena) void {
         if (large == null or b.len > large.?.len) large = b;
     }
     if (large) |b| self.lcur, self.lend = usable(b);
+    self.lbeg = self.lcur;
+    self.lfin = self.lend;
+    self.used = 0;
     it = self.buffers;
     while (it) |b| : (it = b.next) {
         if (b == small or b == large) continue;
@@ -332,11 +352,20 @@ fn grow(self: *Arena, need: usize, ra: usize) bool {
     const sum = std.math.add(usize, self.last_size, own) catch return false;
     const size = @max(self.min_buffer_size, std.math.add(usize, sum, sum / 2) catch sum);
     const raw = self.newBuf(size, ra) orelse return false;
+    self.used += self.largeTaken();
     self.pushHole(self.lcur, self.lend - self.lcur);
     self.lcur = @intFromPtr(raw) + @sizeOf(Buf);
     self.lend = @intFromPtr(raw) + size;
+    self.lbeg = self.lcur;
+    self.lfin = self.lend;
     self.last_size = size;
     return true;
+}
+
+/// Bytes taken from the large region since it became one: bumped from the
+/// bottom, and sliced off the top for the small region.
+fn largeTaken(self: *const Arena) usize {
+    return (self.lcur - self.lbeg) + (self.lfin - self.lend);
 }
 
 fn resize(ctx: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ra: usize) bool {

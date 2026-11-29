@@ -259,7 +259,9 @@ pub const ServerConfig = struct {
         /// The most a request's arena keeps for the next request. Of the
         /// buffers a request took, the largest up to this size is kept,
         /// which is enough for the next request like it, and the rest is
-        /// given back.
+        /// given back. A buffer much larger than what requests have needed
+        /// lately is given back too, so one large request doesn't keep its
+        /// memory for good.
         arena_retain_limit: usize = 1_048_576,
         /// Undo `Content-Encoding` on request bodies. A coding we cannot
         /// undo fails the read with `error.UnsupportedContentEncoding`
