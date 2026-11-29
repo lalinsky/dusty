@@ -30,6 +30,12 @@ initial: ?*Buf = null,
 capacity: usize = 0,
 /// Sets the size of the next buffer, half of what there is so far.
 general_capacity: usize = 0,
+/// Bytes handed out and not freed since the last reset, and the most
+/// there were.
+live: usize = 0,
+peak: usize = 0,
+/// The buffer `retain_with_limit` merged into last.
+merged: ?*Buf = null,
 bins: [bin_count]?*Hole = @splat(null),
 /// A bit for each bin that has holes.
 mask: Mask = 0,
@@ -97,6 +103,7 @@ pub fn reset(self: *Arena, mode: ResetMode) void {
     switch (mode) {
         .initial => if (self.buffers != self.initial) {
             self.freeBuffers(self.initial);
+            self.merged = null;
             self.general_capacity = self.capacity + self.fixed.len;
         },
         .retain_capacity => {},
@@ -139,11 +146,27 @@ fn retainWithLimit(self: *Arena, limit: usize) void {
         grown += b.len;
     }
     if (count == 0 or (count == 1 and base + grown <= limit)) return;
-    const size = @min(grown, limit -| base);
+    // Sized for the most that was in use rather than for every buffer the
+    // arena grew through. Bytes lost to padding and small frees are not
+    // counted, so if that was too little, the next time it is everything.
+    var size = grown;
+    if (self.merged == null or !self.holds(self.merged.?)) {
+        size = @min(size, (self.peak -| base) + @sizeOf(Buf));
+    }
+    size = @min(size, limit -| base);
     self.freeBuffers(self.initial);
+    self.merged = null;
     // Without it the arena only grows again, so a failure is no worse.
-    if (size >= first_buf) _ = self.newBuf(size, @returnAddress());
+    if (size >= first_buf and self.newBuf(size, @returnAddress()) != null) {
+        self.merged = self.buffers;
+    }
     self.general_capacity = self.capacity + self.fixed.len;
+}
+
+fn holds(self: *const Arena, buf: *Buf) bool {
+    var it = self.buffers;
+    while (it) |b| : (it = b.next) if (b == buf) return true;
+    return false;
 }
 
 fn freeBuffers(self: *Arena, keep: ?*Buf) void {
@@ -173,6 +196,8 @@ fn startOver(self: *Arena) void {
     self.end = 0;
     self.rcur = 0;
     self.rend = 0;
+    self.live = 0;
+    self.peak = 0;
     if (self.fixed.len != 0) {
         self.cur = @intFromPtr(self.fixed.ptr);
         self.end = self.cur + self.fixed.len;
@@ -267,10 +292,18 @@ fn alloc(ctx: *anyopaque, n: usize, alignment: Alignment, ra: usize) ?[*]u8 {
     const start = alignment.forward(self.cur);
     if (start +| n > self.end) {
         @branchHint(.unlikely);
-        return self.allocSlow(n, alignment, ra);
+        const p = self.allocSlow(n, alignment, ra) orelse return null;
+        self.track(self.live + n);
+        return p;
     }
     self.cur = start + n;
+    self.track(self.live + n);
     return @ptrFromInt(start);
+}
+
+inline fn track(self: *Arena, live: usize) void {
+    self.live = live;
+    self.peak = @max(self.peak, live);
 }
 
 /// Tries a hole, then the reserve, then the child allocator.
@@ -326,15 +359,14 @@ fn resize(ctx: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, r
     if (old_end == self.cur) {
         if (start +| new_len > self.end) return false;
         self.cur = start + new_len;
-        return true;
-    }
-    if (old_end == self.rcur) {
+    } else if (old_end == self.rcur) {
         if (start +| new_len > self.rend) return false;
         self.rcur = start + new_len;
-        return true;
+    } else {
+        if (new_len > memory.len) return false;
+        self.pushHole(start + new_len, memory.len - new_len);
     }
-    if (new_len > memory.len) return false;
-    self.pushHole(start + new_len, memory.len - new_len);
+    self.track(self.live - memory.len + new_len);
     return true;
 }
 
@@ -346,6 +378,7 @@ fn free(ctx: *anyopaque, memory: []u8, alignment: Alignment, ra: usize) void {
     _ = alignment;
     _ = ra;
     const self: *Arena = @ptrCast(@alignCast(ctx));
+    self.live -= memory.len;
     const start = @intFromPtr(memory.ptr);
     const old_end = start + memory.len;
     if (old_end == self.cur) {
@@ -512,7 +545,10 @@ test "retain_with_limit lets a list grow in place the next time" {
             // Once out of the caller's buffer, and not again.
             try std.testing.expect(copies <= 2);
         }
+        const grown = arena.queryCapacity();
         arena.reset(.{ .retain_with_limit = 1024 * 1024 });
+        // Sized for what was in use, not for every buffer it grew through.
+        if (round == 0) try std.testing.expect(arena.queryCapacity() < grown);
         try std.testing.expect(arena.queryCapacity() <= 1024 * 1024);
     }
     // What does not fit under the limit is given back.
