@@ -36,6 +36,8 @@ initial: ?*Buf = null,
 capacity: usize = 0,
 /// The size of the last buffer, which the next one grows from.
 last_size: usize = 0,
+/// The smallest buffer the arena takes from the child allocator.
+min_buffer_size: usize = 4096,
 bins: [bin_count]?*Hole = @splat(null),
 /// A bit for each bin that has holes.
 mask: Mask = 0,
@@ -47,7 +49,6 @@ const bin_count = 8;
 const min_bin = std.math.log2_int(usize, min_hole);
 const Mask = u8;
 const Bin = std.math.Log2Int(Mask);
-const min_buf = 4096;
 /// How much of the large region the small one takes at a time.
 const small_slice = 4096;
 
@@ -329,7 +330,7 @@ fn allocLarge(self: *Arena, n: usize, alignment: Alignment, ra: usize) ?[*]u8 {
 fn grow(self: *Arena, need: usize, ra: usize) bool {
     const own = std.math.add(usize, need, @sizeOf(Buf)) catch return false;
     const sum = std.math.add(usize, self.last_size, own) catch return false;
-    const size = @max(min_buf, std.math.add(usize, sum, sum / 2) catch sum);
+    const size = @max(self.min_buffer_size, std.math.add(usize, sum, sum / 2) catch sum);
     const raw = self.newBuf(size, ra) orelse return false;
     self.pushHole(self.lcur, self.lend - self.lcur);
     self.lcur = @intFromPtr(raw) + @sizeOf(Buf);

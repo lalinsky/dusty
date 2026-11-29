@@ -252,13 +252,14 @@ pub const ServerConfig = struct {
         /// for `max_connections` of these, not for what a peer has to send
         /// to get one.
         max_body_size: usize = 1_048_576, // 1MB default
-        /// Memory a request's arena starts with, allocated together with
-        /// the request's buffers. Set this to what most requests need.
+        /// The smallest buffer a request's arena takes from the server's
+        /// allocator, which is the first one. Set this to what most
+        /// requests need, so they take one.
         arena_size: usize = 8 * 1024,
-        /// The most a request's arena keeps for the next request on top of
-        /// `arena_size`. Of what a request took beyond `arena_size`, the
-        /// largest buffer up to this size is kept, which is enough for the
-        /// next request like it, and the rest is given back.
+        /// The most a request's arena keeps for the next request. Of the
+        /// buffers a request took, the largest up to this size is kept,
+        /// which is enough for the next request like it, and the rest is
+        /// given back.
         arena_retain_limit: usize = 1_048_576,
         /// Undo `Content-Encoding` on request bodies. A coding we cannot
         /// undo fails the read with `error.UnsupportedContentEncoding`
