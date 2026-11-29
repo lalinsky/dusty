@@ -246,16 +246,20 @@ pub const ServerConfig = struct {
         /// decoded rather than what arrived.
         ///
         /// Which is the limit worth enforcing, but note what it costs: a
-        /// request can grow its arena by this much until it is done, and a
-        /// compressed request reaches it for a fraction of the bytes on
-        /// the wire. Size memory for `max_connections` of these, not for
-        /// what a peer has to send to get one.
+        /// request can grow its arena by this much, the pooled arena keeps
+        /// up to `arena_retain_limit` of it, and a compressed request
+        /// reaches it for a fraction of the bytes on the wire. Size memory
+        /// for `max_connections` of these, not for what a peer has to send
+        /// to get one.
         max_body_size: usize = 1_048_576, // 1MB default
         /// Memory a request's arena starts with, allocated together with
-        /// the request's buffers. A request that needs more takes it from
-        /// the server's allocator and gives it back when it is done, so
-        /// set this to what most requests need.
+        /// the request's buffers. Set this to what most requests need.
         arena_size: usize = 8 * 1024,
+        /// The most a request's arena keeps for the next request, counting
+        /// `arena_size`. What a request takes on top of `arena_size` is
+        /// kept as one buffer up to this, so the next request like it
+        /// doesn't allocate, and the rest is given back.
+        arena_retain_limit: usize = 1_048_576,
         /// Undo `Content-Encoding` on request bodies. A coding we cannot
         /// undo fails the read with `error.UnsupportedContentEncoding`
         /// rather than handing the handler bytes it would misread.

@@ -15,12 +15,6 @@ pub const RequestBuffers = struct {
     node: std.SinglyLinkedList.Node = .{},
     /// The shard it was taken from, and goes back to.
     shard: u8 = 0,
-
-    /// Empties the arena for the next request, giving back what the last
-    /// one grew it by.
-    pub fn resetArena(self: *RequestBuffers) void {
-        self.arena.reset(.initial);
-    }
 };
 
 pub const RequestBuffersPool = struct {
@@ -28,9 +22,10 @@ pub const RequestBuffersPool = struct {
     io: std.Io,
     read_buffer_len: usize,
     write_buffer_len: usize,
-    /// What each arena starts with, and goes back to once a request is
-    /// done with it.
+    /// What each arena starts with.
     arena_size: usize,
+    /// The most an arena keeps once a request is done with it.
+    arena_retain_limit: usize,
     shards: [shard_count]Shard = @splat(.{}),
 
     const shard_count = 16;
@@ -42,13 +37,14 @@ pub const RequestBuffersPool = struct {
         _: void align(std.atomic.cache_line) = {},
     };
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, read_buffer_len: usize, write_buffer_len: usize, arena_size: usize) RequestBuffersPool {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, read_buffer_len: usize, write_buffer_len: usize, arena_size: usize, arena_retain_limit: usize) RequestBuffersPool {
         return .{
             .allocator = allocator,
             .io = io,
             .read_buffer_len = read_buffer_len,
             .write_buffer_len = write_buffer_len,
             .arena_size = arena_size,
+            .arena_retain_limit = arena_retain_limit,
         };
     }
 
@@ -76,9 +72,15 @@ pub const RequestBuffersPool = struct {
         return buffers;
     }
 
+    /// Empties a set's arena for the next request, keeping at most
+    /// `arena_retain_limit` of it.
+    pub fn resetArena(self: *const RequestBuffersPool, buffers: *RequestBuffers) void {
+        buffers.arena.reset(.{ .retain_with_limit = self.arena_retain_limit });
+    }
+
     /// Gives a set back to the shard it was taken from, its arena reset.
     pub fn release(self: *RequestBuffersPool, buffers: *RequestBuffers) void {
-        buffers.resetArena();
+        self.resetArena(buffers);
         const shard = &self.shards[buffers.shard];
         shard.mutex.lockUncancelable(self.io);
         defer shard.mutex.unlock(self.io);
@@ -114,7 +116,7 @@ pub const RequestBuffersPool = struct {
 };
 
 test "RequestBuffersPool: a set given back is the next one taken with the same key" {
-    var pool: RequestBuffersPool = .init(std.testing.allocator, std.testing.io, 128, 64, 256);
+    var pool: RequestBuffersPool = .init(std.testing.allocator, std.testing.io, 128, 64, 256, 16 * 1024);
     defer pool.deinit();
 
     const a = try pool.acquire(1);
@@ -136,7 +138,7 @@ test "RequestBuffersPool: a set given back is the next one taken with the same k
 }
 
 test "RequestBuffersPool: a set goes back to the shard it came from" {
-    var pool: RequestBuffersPool = .init(std.testing.allocator, std.testing.io, 128, 64, 256);
+    var pool: RequestBuffersPool = .init(std.testing.allocator, std.testing.io, 128, 64, 256, 16 * 1024);
     defer pool.deinit();
 
     // Two keys that land on different shards.
@@ -153,17 +155,17 @@ test "RequestBuffersPool: a set goes back to the shard it came from" {
     pool.release(a);
 }
 
-test "RequestBuffersPool: an arena that grew gives the rest back" {
-    var pool: RequestBuffersPool = .init(std.testing.allocator, std.testing.io, 128, 64, 256);
+test "RequestBuffersPool: an arena keeps what it grew by up to the limit" {
+    var pool: RequestBuffersPool = .init(std.testing.allocator, std.testing.io, 128, 64, 256, 16 * 1024);
     defer pool.deinit();
 
     const a = try pool.acquire(1);
-    _ = try a.arena.allocator().alloc(u8, 64 * 1024);
-    try std.testing.expect(a.arena.queryCapacity() > 256);
-    a.resetArena();
-    try std.testing.expectEqual(256, a.arena.queryCapacity());
+    _ = try a.arena.allocator().alloc(u8, 8 * 1024);
+    pool.resetArena(a);
+    const kept = a.arena.queryCapacity();
+    try std.testing.expect(kept > 8 * 1024 and kept <= 16 * 1024);
 
     _ = try a.arena.allocator().alloc(u8, 64 * 1024);
     pool.release(a);
-    try std.testing.expectEqual(256, a.arena.queryCapacity());
+    try std.testing.expect(a.arena.queryCapacity() <= 16 * 1024);
 }

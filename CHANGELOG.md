@@ -6,8 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
-- `request.arena_size`, the memory a request's arena starts with, 8 KiB by default. What a larger request takes on top of it is given back when the request is done.
-- `ws.arena_retain_limit`, the most memory a WebSocket's message arena keeps for the next message. It defaults to 1 MiB; what a larger message grew it past is given back.
+- `request.arena_size`, the memory a request's arena starts with, 8 KiB by default.
+- `request.arena_retain_limit` and `ws.arena_retain_limit`, the most memory a request's arena and a WebSocket's message arena keep for the next request or message. Both default to 1 MiB; what a larger request or message grew them past is given back.
 - `req.started_at`, when the request arrived by the wall clock. The response's `Date` header is made from it, so the clock is read once per request.
 
 ### Changed

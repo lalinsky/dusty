@@ -51,12 +51,16 @@ comptime {
 const Buf = struct { next: ?*Buf, len: usize };
 const Hole = struct { next: ?*Hole, len: usize };
 
-pub const ResetMode = enum {
+pub const ResetMode = union(enum) {
     /// Back to how the arena was initialized, giving the child allocator
     /// everything taken from it since.
     initial,
     /// Keeps every buffer for the allocations to come.
     retain_capacity,
+    /// Keeps at most this many bytes, counting what the arena was
+    /// initialized with. What it grew by is merged into one buffer, so
+    /// lists that grow the same way next time grow in place.
+    retain_with_limit: usize,
 };
 
 pub fn init(child: Allocator) Arena {
@@ -90,9 +94,13 @@ pub fn deinit(self: *Arena) void {
 }
 
 pub fn reset(self: *Arena, mode: ResetMode) void {
-    if (mode == .initial and self.buffers != self.initial) {
-        self.freeBuffers(self.initial);
-        self.general_capacity = self.capacity + self.fixed.len;
+    switch (mode) {
+        .initial => if (self.buffers != self.initial) {
+            self.freeBuffers(self.initial);
+            self.general_capacity = self.capacity + self.fixed.len;
+        },
+        .retain_capacity => {},
+        .retain_with_limit => |limit| self.retainWithLimit(limit),
     }
     self.startOver();
 }
@@ -118,6 +126,24 @@ fn newBuf(self: *Arena, size: usize, ra: usize) ?[*]u8 {
     self.buffers = b;
     self.capacity += size;
     return raw;
+}
+
+fn retainWithLimit(self: *Arena, limit: usize) void {
+    const base = self.fixed.len + if (self.initial) |b| b.len else 0;
+    var count: usize = 0;
+    var grown: usize = 0;
+    var it = self.buffers;
+    while (it) |b| : (it = b.next) {
+        if (b == self.initial) continue;
+        count += 1;
+        grown += b.len;
+    }
+    if (count == 0 or (count == 1 and base + grown <= limit)) return;
+    const size = @min(grown, limit -| base);
+    self.freeBuffers(self.initial);
+    // Without it the arena only grows again, so a failure is no worse.
+    if (size >= first_buf) _ = self.newBuf(size, @returnAddress());
+    self.general_capacity = self.capacity + self.fixed.len;
 }
 
 fn freeBuffers(self: *Arena, keep: ?*Buf) void {
@@ -386,7 +412,11 @@ test "random alloc/free/resize never corrupts live data" {
         }
         for (live.items) |l| try check(l);
         live.clearRetainingCapacity();
-        arena.reset(if (round % 8 == 7) .initial else .retain_capacity);
+        arena.reset(switch (round % 8) {
+            7 => .initial,
+            3, 5 => .{ .retain_with_limit = 64 * 1024 },
+            else => .retain_capacity,
+        });
     }
 }
 
@@ -459,6 +489,35 @@ test "a nested arena's buffer is reused by the parent after deinit" {
         nested.deinit();
     }
     try std.testing.expectEqual(before, parent.queryCapacity());
+}
+
+test "retain_with_limit lets a list grow in place the next time" {
+    var counting: CountingChild = .{ .inner = std.testing.allocator };
+    var storage: [8192]u8 align(16) = undefined;
+    var arena: Arena = .initBuffer(counting.allocator(), &storage);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (0..3) |round| {
+        const before = counting.allocs;
+        var list: std.ArrayList(u8) = .empty;
+        var copies: usize = 0;
+        var last = list.items.ptr;
+        for (0..64) |_| {
+            try list.appendNTimes(a, 'x', 4096);
+            if (list.items.ptr != last) copies += 1;
+            last = list.items.ptr;
+        }
+        if (round > 0) {
+            try std.testing.expectEqual(before, counting.allocs);
+            // Once out of the caller's buffer, and not again.
+            try std.testing.expect(copies <= 2);
+        }
+        arena.reset(.{ .retain_with_limit = 1024 * 1024 });
+        try std.testing.expect(arena.queryCapacity() <= 1024 * 1024);
+    }
+    // What does not fit under the limit is given back.
+    arena.reset(.{ .retain_with_limit = 8192 });
+    try std.testing.expectEqual(8192, arena.queryCapacity());
 }
 
 const CountingChild = struct {

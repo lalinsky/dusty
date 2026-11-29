@@ -499,7 +499,7 @@ pub fn Server(comptime App: type) type {
                 .address = undefined,
                 .ready = .unset,
                 ._middleware_registry = .{},
-                .request_buffers = .init(allocator, io, config.request.buffer_size + body_read_reserve, config.response.write_buffer_size, config.request.arena_size),
+                .request_buffers = .init(allocator, io, config.request.buffer_size + body_read_reserve, config.response.write_buffer_size, config.request.arena_size, config.request.arena_retain_limit),
             };
         }
 
@@ -1415,7 +1415,7 @@ pub fn Server(comptime App: type) type {
 
                 parser.reset();
                 request.reset();
-                buffers.?.resetArena();
+                self.request_buffers.resetArena(buffers.?);
                 connection.rewindReader();
             }
         }
