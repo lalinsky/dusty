@@ -1,13 +1,17 @@
 //! An arena allocator that reuses freed memory.
 //!
 //! Like `std.heap.ArenaAllocator`, it hands out memory by bumping a pointer
-//! and gives it all back at once. Unlike it, a freed chunk of `min_hole`
-//! bytes or more, such as the old buffer of a list that grew, is kept on a
+//! and gives it all back at once, and it takes buffers from the child
+//! allocator the same way, each half again as large as the last and the
+//! allocation together. Unlike it, a freed chunk of `min_hole` bytes or
+//! more, such as the old buffer of a list that grew, is kept on a
 //! size-binned free list and filled by later allocations.
 //!
-//! Allocations bump `cur` through the active region. Once that is a reused
-//! chunk, the untouched rest of the buffer waits as the reserve (`rcur`),
-//! for requests too large for the freed chunks.
+//! Allocations of `min_hole` bytes or more bump through the large region,
+//! the newest buffer, where the last one can grow in place. Smaller ones
+//! bump through the small region, which is a freed chunk when there is one
+//! and a slice off the top of the large region otherwise, so they don't
+//! land right after an allocation that is still growing.
 //!
 //! Not thread-safe.
 
@@ -18,24 +22,20 @@ const Alignment = std.mem.Alignment;
 const Arena = @This();
 
 child: Allocator,
+/// The small region.
 cur: usize = 0,
 end: usize = 0,
-rcur: usize = 0,
-rend: usize = 0,
+/// The large region.
+lcur: usize = 0,
+lend: usize = 0,
 /// The caller's buffer, from `initBuffer`.
 fixed: []u8 = &.{},
 buffers: ?*Buf = null,
-/// The buffer `initCapacity` took, the last on `buffers`.
+/// The buffer `initCapacity` took.
 initial: ?*Buf = null,
 capacity: usize = 0,
-/// Sets the size of the next buffer, half of what there is so far.
-general_capacity: usize = 0,
-/// Bytes handed out and not freed since the last reset, and the most
-/// there were.
-live: usize = 0,
-peak: usize = 0,
-/// The buffer `retain_with_limit` merged into last.
-merged: ?*Buf = null,
+/// The size of the last buffer, which the next one grows from.
+last_size: usize = 0,
 bins: [bin_count]?*Hole = @splat(null),
 /// A bit for each bin that has holes.
 mask: Mask = 0,
@@ -47,7 +47,9 @@ const bin_count = 8;
 const min_bin = std.math.log2_int(usize, min_hole);
 const Mask = u8;
 const Bin = std.math.Log2Int(Mask);
-const first_buf = 4096;
+const min_buf = 4096;
+/// How much of the large region the small one takes at a time.
+const small_slice = 4096;
 
 comptime {
     std.debug.assert(@sizeOf(Hole) <= min_hole);
@@ -63,9 +65,10 @@ pub const ResetMode = union(enum) {
     initial,
     /// Keeps every buffer for the allocations to come.
     retain_capacity,
-    /// Keeps at most this many bytes, counting what the arena was
-    /// initialized with. What it grew by is merged into one buffer, so
-    /// lists that grow the same way next time grow in place.
+    /// Keeps the largest buffer the arena took that is at most this many
+    /// bytes, on top of what it was initialized with, and gives the rest
+    /// back. A buffer grows from the previous one, so the largest holds
+    /// what the others did, and the next request like the last fits in it.
     retain_with_limit: usize,
 };
 
@@ -80,7 +83,7 @@ pub fn initCapacity(child: Allocator, size: usize) Allocator.Error!Arena {
     const total = std.math.add(usize, size, @sizeOf(Buf)) catch return error.OutOfMemory;
     _ = self.newBuf(total, @returnAddress()) orelse return error.OutOfMemory;
     self.initial = self.buffers;
-    self.general_capacity = total;
+    self.last_size = total;
     self.startOver();
     return self;
 }
@@ -89,25 +92,33 @@ pub fn initCapacity(child: Allocator, size: usize) Allocator.Error!Arena {
 pub fn initBuffer(child: Allocator, buffer: []u8) Arena {
     var self = init(child);
     self.fixed = buffer;
-    self.general_capacity = buffer.len;
+    self.last_size = buffer.len;
     self.startOver();
     return self;
 }
 
 pub fn deinit(self: *Arena) void {
-    self.freeBuffers(null);
+    self.freeBuffers(null, null);
     self.* = undefined;
 }
 
 pub fn reset(self: *Arena, mode: ResetMode) void {
     switch (mode) {
-        .initial => if (self.buffers != self.initial) {
-            self.freeBuffers(self.initial);
-            self.merged = null;
-            self.general_capacity = self.capacity + self.fixed.len;
+        .initial => {
+            self.freeBuffers(self.initial, null);
+            self.last_size = self.initialSize();
         },
         .retain_capacity => {},
-        .retain_with_limit => |limit| self.retainWithLimit(limit),
+        .retain_with_limit => |limit| {
+            var largest: ?*Buf = null;
+            var it = self.buffers;
+            while (it) |b| : (it = b.next) {
+                if (b == self.initial or b.len > limit) continue;
+                if (largest == null or b.len > largest.?.len) largest = b;
+            }
+            self.freeBuffers(self.initial, largest);
+            self.last_size = if (largest) |b| b.len else self.initialSize();
+        },
     }
     self.startOver();
 }
@@ -126,6 +137,10 @@ pub fn allocator(self: *Arena) Allocator {
     } };
 }
 
+fn initialSize(self: *const Arena) usize {
+    return self.fixed.len + if (self.initial) |b| b.len else 0;
+}
+
 fn newBuf(self: *Arena, size: usize, ra: usize) ?[*]u8 {
     const raw = self.child.rawAlloc(size, .of(Buf), ra) orelse return null;
     const b: *Buf = @ptrCast(@alignCast(raw));
@@ -135,58 +150,33 @@ fn newBuf(self: *Arena, size: usize, ra: usize) ?[*]u8 {
     return raw;
 }
 
-fn retainWithLimit(self: *Arena, limit: usize) void {
-    const base = self.fixed.len + if (self.initial) |b| b.len else 0;
-    var count: usize = 0;
-    var grown: usize = 0;
-    var it = self.buffers;
-    while (it) |b| : (it = b.next) {
-        if (b == self.initial) continue;
-        count += 1;
-        grown += b.len;
-    }
-    if (count == 0 or (count == 1 and base + grown <= limit)) return;
-    // Sized for the most that was in use rather than for every buffer the
-    // arena grew through. Bytes lost to padding and small frees are not
-    // counted, so if that was too little, the next time it is everything.
-    var size = grown;
-    if (self.merged == null or !self.holds(self.merged.?)) {
-        size = @min(size, (self.peak -| base) + @sizeOf(Buf));
-    }
-    size = @min(size, limit -| base);
-    self.freeBuffers(self.initial);
-    self.merged = null;
-    // Without it the arena only grows again, so a failure is no worse.
-    if (size >= first_buf and self.newBuf(size, @returnAddress()) != null) {
-        self.merged = self.buffers;
-    }
-    self.general_capacity = self.capacity + self.fixed.len;
-}
-
-fn holds(self: *const Arena, buf: *Buf) bool {
-    var it = self.buffers;
-    while (it) |b| : (it = b.next) if (b == buf) return true;
-    return false;
-}
-
-fn freeBuffers(self: *Arena, keep: ?*Buf) void {
-    var it = self.buffers;
-    while (it) |b| {
-        it = b.next;
-        if (b == keep) continue;
-        const raw: [*]u8 = @ptrCast(b);
-        self.child.rawFree(raw[0..b.len], .of(Buf), @returnAddress());
-    }
-    self.buffers = keep;
+/// Gives the child allocator every buffer but `a` and `b`.
+fn freeBuffers(self: *Arena, a: ?*Buf, b: ?*Buf) void {
+    var kept: ?*Buf = null;
     self.capacity = 0;
-    if (keep) |b| {
-        b.next = null;
-        self.capacity = b.len;
+    var it = self.buffers;
+    while (it) |buf| {
+        it = buf.next;
+        if (buf == a or buf == b) {
+            buf.next = kept;
+            kept = buf;
+            self.capacity += buf.len;
+            continue;
+        }
+        const raw: [*]u8 = @ptrCast(buf);
+        self.child.rawFree(raw[0..buf.len], .of(Buf), @returnAddress());
     }
+    self.buffers = kept;
 }
 
-/// Makes all the memory the arena holds free again: one buffer is the
-/// active region, the others are holes.
+fn usable(b: *Buf) struct { usize, usize } {
+    const start = @intFromPtr(b) + @sizeOf(Buf);
+    return .{ start, @intFromPtr(b) + b.len };
+}
+
+/// Makes all the memory the arena holds free again: what it was
+/// initialized with is the small region, the largest buffer the large
+/// region, and the others are holes.
 fn startOver(self: *Arena) void {
     if (self.mask != 0) {
         self.bins = @splat(null);
@@ -194,22 +184,28 @@ fn startOver(self: *Arena) void {
     }
     self.cur = 0;
     self.end = 0;
-    self.rcur = 0;
-    self.rend = 0;
-    self.live = 0;
-    self.peak = 0;
+    self.lcur = 0;
+    self.lend = 0;
+    var small: ?*Buf = null;
     if (self.fixed.len != 0) {
         self.cur = @intFromPtr(self.fixed.ptr);
         self.end = self.cur + self.fixed.len;
+    } else if (self.initial) |b| {
+        small = b;
+        self.cur, self.end = usable(b);
     }
+    var large: ?*Buf = null;
     var it = self.buffers;
     while (it) |b| : (it = b.next) {
-        const start = @intFromPtr(b) + @sizeOf(Buf);
-        const len = b.len - @sizeOf(Buf);
-        if (self.end == 0) {
-            self.cur = start;
-            self.end = start + len;
-        } else self.pushHole(start, len);
+        if (b == small) continue;
+        if (large == null or b.len > large.?.len) large = b;
+    }
+    if (large) |b| self.lcur, self.lend = usable(b);
+    it = self.buffers;
+    while (it) |b| : (it = b.next) {
+        if (b == small or b == large) continue;
+        const start, const end = usable(b);
+        self.pushHole(start, end - start);
     }
 }
 
@@ -264,90 +260,82 @@ fn popSmallestFit(self: *Arena, n: usize, need: usize, alignment: Alignment) ?*H
     return null;
 }
 
-fn hasReserve(self: *const Arena) bool {
-    return self.rcur < self.rend;
-}
-
-/// What is left of the active region becomes the reserve, or a hole if
-/// there is a reserve already.
-fn retireActive(self: *Arena) void {
-    if (self.hasReserve()) {
-        self.pushHole(self.cur, self.end - self.cur);
-    } else {
-        self.rcur = self.cur;
-        self.rend = self.end;
+fn alloc(ctx: *anyopaque, n: usize, alignment: Alignment, ra: usize) ?[*]u8 {
+    const self: *Arena = @ptrCast(@alignCast(ctx));
+    if (n < min_hole) {
+        const start = alignment.forward(self.cur);
+        if (start + n > self.end) {
+            @branchHint(.unlikely);
+            return self.allocSmall(n, alignment, ra);
+        }
+        self.cur = start + n;
+        return @ptrFromInt(start);
     }
+    const start = alignment.forward(self.lcur);
+    if (start +| n > self.lend) return self.allocLarge(n, alignment, ra);
+    self.lcur = start + n;
+    return @ptrFromInt(start);
 }
 
-/// Makes `start..end` the active region and takes `n` bytes from it.
-fn activate(self: *Arena, start: usize, end: usize, n: usize, alignment: Alignment) [*]u8 {
+/// Moves the small region to `start..end` and takes `n` bytes from it.
+fn moveSmall(self: *Arena, start: usize, end: usize, n: usize, alignment: Alignment) [*]u8 {
+    self.pushHole(self.cur, self.end - self.cur);
     const aligned = alignment.forward(start);
     self.cur = aligned + n;
     self.end = end;
     return @ptrFromInt(aligned);
 }
 
-fn alloc(ctx: *anyopaque, n: usize, alignment: Alignment, ra: usize) ?[*]u8 {
-    const self: *Arena = @ptrCast(@alignCast(ctx));
-    const start = alignment.forward(self.cur);
-    if (start +| n > self.end) {
-        @branchHint(.unlikely);
-        const p = self.allocSlow(n, alignment, ra) orelse return null;
-        self.track(self.live + n);
-        return p;
+/// Tries a hole, then a slice off the top of the large region.
+fn allocSmall(self: *Arena, n: usize, alignment: Alignment, ra: usize) ?[*]u8 {
+    @branchHint(.cold);
+    const need = n + alignment.toByteUnits() - 1;
+    if (self.popSmallestFit(n, need, alignment)) |hole| {
+        const start = @intFromPtr(hole);
+        return self.moveSmall(start, start + hole.len, n, alignment);
     }
-    self.cur = start + n;
-    self.track(self.live + n);
+    if (self.lend - self.lcur < need and !self.grow(need, ra)) return null;
+    const end = self.lend;
+    self.lend -= @min(@max(small_slice, need), self.lend - self.lcur);
+    return self.moveSmall(self.lend, end, n, alignment);
+}
+
+/// Tries a hole, then the small region, then a new buffer.
+fn allocLarge(self: *Arena, n: usize, alignment: Alignment, ra: usize) ?[*]u8 {
+    @branchHint(.cold);
+    const need = std.math.add(usize, n, alignment.toByteUnits() - 1) catch return null;
+    if (self.popSmallestFit(n, need, alignment)) |hole| {
+        const start = alignment.forward(@intFromPtr(hole));
+        const end = @intFromPtr(hole) + hole.len;
+        self.pushHole(start + n, end - (start + n));
+        return @ptrFromInt(start);
+    }
+    {
+        const start = alignment.forward(self.cur);
+        if (start +| n <= self.end) {
+            self.cur = start + n;
+            return @ptrFromInt(start);
+        }
+    }
+    if (!self.grow(need, ra)) return null;
+    const start = alignment.forward(self.lcur);
+    self.lcur = start + n;
     return @ptrFromInt(start);
 }
 
-inline fn track(self: *Arena, live: usize) void {
-    self.live = live;
-    self.peak = @max(self.peak, live);
-}
-
-/// Tries a hole, then the reserve, then the child allocator.
-fn allocSlow(self: *Arena, n: usize, alignment: Alignment, ra: usize) ?[*]u8 {
-    @branchHint(.cold);
-    const need = std.math.add(usize, n, alignment.toByteUnits() - 1) catch return null;
-    const own = std.math.add(usize, need, @sizeOf(Buf)) catch return null;
-
-    if (self.popSmallestFit(n, need, alignment)) |hole| {
-        self.retireActive();
-        const start = @intFromPtr(hole);
-        return self.activate(start, start + hole.len, n, alignment);
-    }
-
-    if (self.hasReserve()) {
-        const start = alignment.forward(self.rcur);
-        if (start +| n <= self.rend) {
-            // A large one leaves the active hole to the small ones.
-            if (n >= min_hole) {
-                self.rcur = start + n;
-                return @ptrFromInt(start);
-            }
-            self.pushHole(self.cur, self.end - self.cur);
-            const rend = self.rend;
-            self.rcur = 0;
-            self.rend = 0;
-            return self.activate(start, rend, n, alignment);
-        }
-    }
-
-    const general = @max(first_buf, self.general_capacity / 2);
-    if (own >= general / 2) {
-        // Gets a buffer of its own, and the active region stays.
-        const raw = self.newBuf(own, ra) orelse return null;
-        return @ptrFromInt(alignment.forward(@intFromPtr(raw) + @sizeOf(Buf)));
-    }
-    const raw = self.newBuf(general, ra) orelse return null;
-    self.general_capacity += general;
-    self.pushHole(self.cur, self.end - self.cur);
-    self.pushHole(self.rcur, self.rend - self.rcur);
-    self.rcur = 0;
-    self.rend = 0;
-    const start = @intFromPtr(raw);
-    return self.activate(start + @sizeOf(Buf), start + general, n, alignment);
+/// Makes a new buffer with room for `need` bytes the large region, sized
+/// like `std.heap.ArenaAllocator` sizes its nodes: half again as large as
+/// the last one and `need` together.
+fn grow(self: *Arena, need: usize, ra: usize) bool {
+    const own = std.math.add(usize, need, @sizeOf(Buf)) catch return false;
+    const sum = std.math.add(usize, self.last_size, own) catch return false;
+    const size = @max(min_buf, std.math.add(usize, sum, sum / 2) catch sum);
+    const raw = self.newBuf(size, ra) orelse return false;
+    self.pushHole(self.lcur, self.lend - self.lcur);
+    self.lcur = @intFromPtr(raw) + @sizeOf(Buf);
+    self.lend = @intFromPtr(raw) + size;
+    self.last_size = size;
+    return true;
 }
 
 fn resize(ctx: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ra: usize) bool {
@@ -356,17 +344,18 @@ fn resize(ctx: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, r
     const self: *Arena = @ptrCast(@alignCast(ctx));
     const start = @intFromPtr(memory.ptr);
     const old_end = start + memory.len;
+    if (old_end == self.lcur) {
+        if (start +| new_len > self.lend) return false;
+        self.lcur = start + new_len;
+        return true;
+    }
     if (old_end == self.cur) {
         if (start +| new_len > self.end) return false;
         self.cur = start + new_len;
-    } else if (old_end == self.rcur) {
-        if (start +| new_len > self.rend) return false;
-        self.rcur = start + new_len;
-    } else {
-        if (new_len > memory.len) return false;
-        self.pushHole(start + new_len, memory.len - new_len);
+        return true;
     }
-    self.track(self.live - memory.len + new_len);
+    if (new_len > memory.len) return false;
+    self.pushHole(start + new_len, memory.len - new_len);
     return true;
 }
 
@@ -378,22 +367,14 @@ fn free(ctx: *anyopaque, memory: []u8, alignment: Alignment, ra: usize) void {
     _ = alignment;
     _ = ra;
     const self: *Arena = @ptrCast(@alignCast(ctx));
-    self.live -= memory.len;
     const start = @intFromPtr(memory.ptr);
     const old_end = start + memory.len;
-    if (old_end == self.cur) {
+    if (old_end == self.lcur) {
+        self.lcur = start;
+    } else if (old_end == self.cur) {
         self.cur = start;
-    } else if (old_end == self.rcur) {
-        self.rcur = start;
-    } else if (memory.len < min_hole) {
-        return;
-    } else if (self.hasReserve()) {
-        self.pushHole(start, memory.len);
     } else {
-        // The first hole is filled right away.
-        self.retireActive();
-        self.cur = start;
-        self.end = old_end;
+        self.pushHole(start, memory.len);
     }
 }
 
@@ -547,7 +528,7 @@ test "retain_with_limit lets a list grow in place the next time" {
         }
         const grown = arena.queryCapacity();
         arena.reset(.{ .retain_with_limit = 1024 * 1024 });
-        // Sized for what was in use, not for every buffer it grew through.
+        // Only the largest buffer is kept.
         if (round == 0) try std.testing.expect(arena.queryCapacity() < grown);
         try std.testing.expect(arena.queryCapacity() <= 1024 * 1024);
     }

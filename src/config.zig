@@ -255,10 +255,10 @@ pub const ServerConfig = struct {
         /// Memory a request's arena starts with, allocated together with
         /// the request's buffers. Set this to what most requests need.
         arena_size: usize = 8 * 1024,
-        /// The most a request's arena keeps for the next request, counting
-        /// `arena_size`. What a request takes on top of `arena_size` is
-        /// kept as one buffer up to this, so the next request like it
-        /// doesn't allocate, and the rest is given back.
+        /// The most a request's arena keeps for the next request on top of
+        /// `arena_size`. Of what a request took beyond `arena_size`, the
+        /// largest buffer up to this size is kept, which is enough for the
+        /// next request like it, and the rest is given back.
         arena_retain_limit: usize = 1_048_576,
         /// Undo `Content-Encoding` on request bodies. A coding we cannot
         /// undo fails the read with `error.UnsupportedContentEncoding`
