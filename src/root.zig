@@ -52,6 +52,9 @@ pub const FetchOptions = @import("client.zig").FetchOptions;
 pub const WebSocketClient = @import("client.zig").WebSocketClient;
 pub const WebSocketUpgradeOptions = @import("client.zig").WebSocketUpgradeOptions;
 
+// Utilities
+pub const Arena = @import("Arena.zig");
+
 test {
     std.testing.refAllDecls(@This());
 }

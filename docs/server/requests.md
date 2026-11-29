@@ -100,6 +100,9 @@ To set a cookie, see [Responses](responses.md).
 after the response has been sent. Values the request gives you, like headers, the body and form
 fields, live in the same memory, so copy them if you need them after that.
 
+The arena is not thread-safe. If a handler starts tasks that run concurrently, don't let them
+allocate from `req.arena` at the same time.
+
 ## I/O
 
 `req.io` is the `std.Io` the server runs on. Pass it to anything in a handler that takes an `Io`,

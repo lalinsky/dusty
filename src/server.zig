@@ -94,11 +94,6 @@ fn remoteAddress(peer: std.Io.net.IpAddress, headers: *const Headers, trusted_pr
 /// connection.
 const ClientAuthRef = tls.ClientAuth;
 
-/// Primed into each pooled request arena, so an ordinary request is served
-/// without growing it. A request that needs more grows it, and keeps up to
-/// `request.arena_retain_limit` of it.
-const request_arena_reserve = 8 * 1024;
-
 /// Requests further apart than this release the connection's request buffers
 /// between them.
 const release_buffers_after_idle_ns = 500 * std.time.ns_per_ms;
@@ -504,7 +499,7 @@ pub fn Server(comptime App: type) type {
                 .address = undefined,
                 .ready = .unset,
                 ._middleware_registry = .{},
-                .request_buffers = .init(allocator, io, config.request.buffer_size + body_read_reserve, config.response.write_buffer_size, request_arena_reserve, config.request.arena_retain_limit),
+                .request_buffers = .init(allocator, io, config.request.buffer_size + body_read_reserve, config.response.write_buffer_size, config.request.arena_size),
             };
         }
 
@@ -1420,7 +1415,7 @@ pub fn Server(comptime App: type) type {
 
                 parser.reset();
                 request.reset();
-                self.request_buffers.resetArena(buffers.?);
+                buffers.?.resetArena();
                 connection.rewindReader();
             }
         }
