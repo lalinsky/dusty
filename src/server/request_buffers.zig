@@ -4,11 +4,12 @@
 //! connections opening and closing at once mostly take different locks.
 
 const std = @import("std");
+const HoleArena = @import("../HoleArena.zig");
 
 /// A request's read and write buffers and arena, in one allocation with
 /// this header.
 pub const RequestBuffers = struct {
-    arena: std.heap.ArenaAllocator,
+    arena: HoleArena,
     read_buffer: []u8,
     write_buffer: []u8,
     node: std.SinglyLinkedList.Node = .{},
@@ -93,16 +94,15 @@ pub const RequestBuffersPool = struct {
         const memory = try self.allocator.alignedAlloc(u8, .of(RequestBuffers), size);
         const buffers: *RequestBuffers = @ptrCast(memory.ptr);
         const read_buffer = memory[@sizeOf(RequestBuffers)..][0..self.read_buffer_len];
+        const write_buffer = memory[@sizeOf(RequestBuffers) + read_buffer.len ..][0..self.write_buffer_len];
+        // The arena's first `arena_reserve` bytes live in this same
+        // allocation, so an ordinary request never grows it.
+        const reserve = memory[@sizeOf(RequestBuffers) + read_buffer.len + write_buffer.len ..];
         buffers.* = .{
-            .arena = .init(self.allocator),
+            .arena = .initBuffer(self.allocator, reserve),
             .read_buffer = read_buffer,
-            .write_buffer = memory[@sizeOf(RequestBuffers) + read_buffer.len ..],
+            .write_buffer = write_buffer,
         };
-        errdefer self.destroy(buffers);
-        // Reset keeps the memory, as one node the requests are then carved
-        // from.
-        _ = try buffers.arena.allocator().alloc(u8, self.arena_reserve);
-        _ = buffers.arena.reset(.retain_capacity);
         return buffers;
     }
 
@@ -113,7 +113,7 @@ pub const RequestBuffersPool = struct {
     }
 
     fn buffersLen(self: *const RequestBuffersPool) usize {
-        return self.read_buffer_len +| self.write_buffer_len;
+        return self.read_buffer_len +| self.write_buffer_len +| self.arena_reserve;
     }
 };
 
