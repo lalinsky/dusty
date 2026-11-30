@@ -119,7 +119,8 @@ const tls_in_place = build_options.use_tls and tls.has_writer_in_place;
 /// layer) and their buffers for one accepted connection. The buffer a
 /// request is read into and its arena are not the connection's: they are
 /// taken from the server's allocator once its first request arrives, and
-/// given back when it goes idle or closes.
+/// given back when it goes idle or closes. The write buffer too, but taken
+/// only once a response is written.
 ///
 /// Initialized in place: `tls_conn` stores pointers into
 /// `tcp_reader`/`tcp_writer`, and `tls_reader`/`tls_writer` store a pointer
@@ -139,6 +140,8 @@ pub const Connection = struct {
     /// While a file is sent as a response body, the file reader borrows
     /// what the reader has free past its buffered bytes.
     read_buffer: []u8,
+    /// How big a write buffer `ensureWriteBuffer` takes; 0 for none.
+    write_buffer_len: usize = 0,
 
     tcp_reader: std.Io.net.Stream.Reader = undefined,
     tcp_writer: std.Io.net.Stream.Writer = undefined,
@@ -239,15 +242,17 @@ pub const Connection = struct {
         self.read_buffer = buffer;
     }
 
-    /// Writes through `buffer` from now on, until `releaseWriteBuffer`.
-    /// Without one, each write goes out as it is made, which is all that
-    /// is written between requests: responses that are one constant string.
-    /// A TLS writer that writes in place has a buffer of its own, inside the
-    /// record being written, and keeps it.
-    pub fn useWriteBuffer(self: *Connection, buffer: []u8) void {
+    /// Writes through a buffer of `write_buffer_len` from now on, taken if
+    /// the writer has none, until `releaseWriteBuffer`. Without one, each
+    /// write goes out as it is made, which is all that is written outside
+    /// a response: replies that are one constant string. A TLS writer that
+    /// writes in place has a buffer of its own, inside the record being
+    /// written, and keeps it.
+    pub fn ensureWriteBuffer(self: *Connection) void {
         if (tls_in_place and self.tls_conn != null) return;
-        std.debug.assert(self.writer.end == 0);
-        self.writer.buffer = buffer;
+        if (self.writer.buffer.len != 0 or self.write_buffer_len == 0) return;
+        // Failing that, writes go out unbuffered.
+        self.writer.buffer = self.allocator.alloc(u8, self.write_buffer_len) catch return;
     }
 
     /// Takes the write buffer back, throwing away what it holds. Every
@@ -255,6 +260,8 @@ pub const Connection = struct {
     /// anything, on a connection that is closing.
     pub fn releaseWriteBuffer(self: *Connection) void {
         if (tls_in_place and self.tls_conn != null) return;
+        if (self.write_buffer_len == 0) return;
+        self.allocator.free(self.writer.buffer);
         self.writer.buffer = &.{};
         self.writer.end = 0;
     }
@@ -504,7 +511,7 @@ pub fn Server(comptime App: type) type {
                 .address = undefined,
                 .ready = .unset,
                 ._middleware_registry = .{},
-                .request_buffers = .init(allocator, config.request.buffer_size + body_read_reserve, config.response.write_buffer_size, request_arena_reserve, config.request.arena_retain_limit),
+                .request_buffers = .init(allocator, config.request.buffer_size + body_read_reserve, request_arena_reserve, config.request.arena_retain_limit),
             };
         }
 
@@ -1159,6 +1166,7 @@ pub fn Server(comptime App: type) type {
         ) !void {
             var idle_read_buffer: [idle_read_buffer_len]u8 = undefined;
             connection.useReadBuffer(&idle_read_buffer);
+            connection.write_buffer_len = self.config.response.write_buffer_size;
             var buffers: ?*RequestBuffers = null;
             defer if (buffers) |b| {
                 connection.releaseWriteBuffer();
@@ -1226,7 +1234,6 @@ pub fn Server(comptime App: type) type {
                     const b = try self.request_buffers.acquire();
                     buffers = b;
                     connection.useReadBuffer(b.read_buffer);
-                    connection.useWriteBuffer(b.write_buffer);
                     request.arena = b.arena.allocator();
                 }
 
