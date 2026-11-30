@@ -19,7 +19,8 @@ pub const WebSocket = struct {
     /// The most the message arena keeps from one batch of messages to the
     /// next. A large message grows it, up to `max_message_size`, and what
     /// it grew past this is given back before the next batch is read.
-    arena_retain_limit: usize = default_arena_retain_limit,
+    /// Null gives all of it back.
+    arena_retain_limit: ?usize = default_arena_retain_limit,
     closed: bool = false,
     auto_responded: bool = false,
     fragmented_type: ?MessageType = null,
@@ -158,7 +159,7 @@ pub const WebSocket = struct {
     }
 
     fn resetMessages(self: *WebSocket) void {
-        _ = self.msg_arena.reset(.{ .retain_with_limit = self.arena_retain_limit });
+        _ = self.msg_arena.reset(if (self.arena_retain_limit) |limit| .{ .retain_with_limit = limit } else .free_all);
         self.auto_responded = false;
     }
 

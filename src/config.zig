@@ -260,7 +260,13 @@ pub const ServerConfig = struct {
         /// buffers a request took, the largest up to this size is kept,
         /// which is enough for the next request like it, and the rest is
         /// given back.
-        arena_retain_limit: usize = 1_048_576,
+        ///
+        /// Null gives all of it back after every request. That suits a
+        /// malloc that is quick to hand it out again, like glibc's or
+        /// mimalloc; Zig's `smp_allocator` maps and unmaps every
+        /// allocation over 32K, so a request that grows past that pays for
+        /// it each time.
+        arena_retain_limit: ?usize = 1_048_576,
         /// Undo `Content-Encoding` on request bodies. A coding we cannot
         /// undo fails the read with `error.UnsupportedContentEncoding`
         /// rather than handing the handler bytes it would misread.
