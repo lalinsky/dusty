@@ -69,7 +69,7 @@ See [`http.Listener`](../../apidocs/#http.Listener) for the other listener optio
 | `request.max_body_size` | 1 MiB | Largest request body |
 | `request.arena_size` | 8 KiB | Smallest buffer a request's arena takes |
 | `request.arena_retain_limit` | 1 MiB | Most memory a request's arena keeps for the next request; null keeps none |
-| `request.buffer_size` | 16 KiB | Largest request line and headers, together |
+| `request.buffer_size` | 15 KiB | Largest request line and headers, together |
 | `request.max_header_count` | 64 | Most headers in a request |
 | `request.max_query_count` | 32 | Most query parameters |
 | `request.max_form_count` | 32 | Most form fields |
