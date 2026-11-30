@@ -33,19 +33,16 @@ pub const RequestBufferSets = struct {
         };
     }
 
-    /// Each buffer is its own allocation: a general-purpose allocator keeps
-    /// freed ones of its size classes for the next taker, and Zig's
-    /// `smp_allocator` maps and unmaps anything over 32K.
+    /// The read and write buffers are one allocation of exactly 32K with
+    /// the defaults, the largest `smp_allocator` keeps in a size class.
     pub fn acquire(self: *const RequestBufferSets) std.mem.Allocator.Error!*RequestBuffers {
         const buffers = try self.allocator.create(RequestBuffers);
         errdefer self.allocator.destroy(buffers);
-        const read_buffer = try self.allocator.alloc(u8, self.read_buffer_len);
-        errdefer self.allocator.free(read_buffer);
-        const write_buffer = try self.allocator.alloc(u8, self.write_buffer_len);
+        const memory = try self.allocator.alloc(u8, self.read_buffer_len +| self.write_buffer_len);
         buffers.* = .{
             .arena = .init(self.allocator),
-            .read_buffer = read_buffer,
-            .write_buffer = write_buffer,
+            .read_buffer = memory[0..self.read_buffer_len],
+            .write_buffer = memory[self.read_buffer_len..],
         };
         buffers.arena.min_buffer_size = self.arena_size;
         return buffers;
@@ -53,8 +50,7 @@ pub const RequestBufferSets = struct {
 
     pub fn release(self: *const RequestBufferSets, buffers: *RequestBuffers) void {
         buffers.arena.deinit();
-        self.allocator.free(buffers.read_buffer);
-        self.allocator.free(buffers.write_buffer);
+        self.allocator.free(buffers.read_buffer.ptr[0 .. buffers.read_buffer.len + buffers.write_buffer.len]);
         self.allocator.destroy(buffers);
     }
 
