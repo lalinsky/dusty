@@ -1337,6 +1337,7 @@ pub const Response = struct {
     /// The header block on the wire. Reports the sentinel, as anything
     /// writing to a `std.Io.Writer` does; the public entry point resolves it.
     fn sendHeader(self: *Response, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        self.conn.ensureWriteBuffer(self.request.arena);
         // Write status line
         try w.print("HTTP/1.1 {d} {f}\r\n", .{ @intFromEnum(self.status), self.status });
         if (self.headers.get("Date") == null) try writeDateLine(w, self.request.started_at);
