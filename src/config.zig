@@ -309,8 +309,9 @@ pub const ServerConfig = struct {
         /// Buffer size (bytes) for writing to the connection while a request
         /// is served. A response head and a body that fits behind it go out
         /// in one write; a streamed chunk, an event or a WebSocket frame is
-        /// assembled in it and sent as it is finished. Taken with the
-        /// request's read buffer, and given back with it. Must not be 0.
+        /// assembled in it and sent as it is finished. Taken from the
+        /// allocator when a response is first written, and given back with
+        /// the request's read buffer. Must not be 0.
         ///
         /// Not used on a TLS connection, which writes into the record
         /// being sent instead.
