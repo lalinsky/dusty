@@ -43,7 +43,9 @@ pub const RequestBuffersPool = struct {
             .allocator = allocator,
             .io = io,
             .read_buffer_len = read_buffer_len,
-            .write_buffer_len = write_buffer_len,
+            // The header comes out of the write buffer, so that 16K buffers
+            // make a set of 32K, the most `smp_allocator` serves from a slab.
+            .write_buffer_len = write_buffer_len -| @sizeOf(RequestBuffers),
             .arena_reserve = arena_reserve,
             .arena_retain_limit = @max(arena_retain_limit, arena_reserve),
         };
@@ -125,7 +127,7 @@ test "RequestBuffersPool: a set given back is the next one taken with the same k
     const b = try pool.acquire(1);
     try std.testing.expect(a != b);
     try std.testing.expectEqual(128, a.read_buffer.len);
-    try std.testing.expectEqual(64, a.write_buffer.len);
+    try std.testing.expectEqual(@as(usize, 64) -| @sizeOf(RequestBuffers), a.write_buffer.len);
 
     pool.release(a);
     pool.release(b);
