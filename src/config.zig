@@ -183,7 +183,7 @@ pub const ServerConfig = struct {
     /// `Listener.kernel_backlog` deep. Null lifts the cap.
     ///
     /// An open connection costs about 2K, 33K more under TLS, and
-    /// `request.buffer_size + response.write_buffer_size + 9K` more once
+    /// `request.buffer_size + 16K` more once
     /// its first request arrives, or only while a request is being served
     /// with `request.keep_buffers_between_requests` off. A request with a body
     /// with a `Content-Encoding` takes 70K more while `request.decompress`
@@ -309,12 +309,13 @@ pub const ServerConfig = struct {
         /// Buffer size (bytes) for writing to the connection while a request
         /// is served. A response head and a body that fits behind it go out
         /// in one write; a streamed chunk, an event or a WebSocket frame is
-        /// assembled in it and sent as it is finished. Taken with the
-        /// request's read buffer, and given back with it. Must not be 0.
+        /// assembled in it and sent as it is finished. What does not fit
+        /// goes out with what it holds in one vectored write. Taken from the
+        /// request's arena as the response is written. Must not be 0.
         ///
         /// Not used on a TLS connection, which writes into the record
         /// being sent instead.
-        write_buffer_size: usize = 16384,
+        write_buffer_size: usize = 2048,
     };
 };
 

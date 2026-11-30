@@ -93,10 +93,11 @@ fn remoteAddress(peer: std.Io.net.IpAddress, headers: *const Headers, trusted_pr
 /// connection.
 const ClientAuthRef = tls.ClientAuth;
 
-/// Primed into each pooled request arena, so an ordinary request is served
-/// without growing it. A request that needs more grows it, and keeps up to
-/// `request.arena_retain_limit` of it.
-const request_arena_reserve = 8 * 1024;
+/// The first buffer of each pooled request arena, so an ordinary request is
+/// served without growing it, less the set's header: with a 16K read buffer
+/// a set is 32K, the most `smp_allocator` serves from a slab. A request that
+/// needs more grows it, and keeps up to `request.arena_retain_limit` more.
+const request_arena_reserve = 16 * 1024;
 
 /// Requests further apart than this release the connection's request buffers
 /// between them.
@@ -118,7 +119,7 @@ const tls_in_place = build_options.use_tls and tls.has_writer_in_place;
 /// layer) and their buffers for one accepted connection. The buffer a
 /// request is read into and its arena are not the connection's: they come
 /// from the server's pool once its first request arrives, and go back when
-/// it closes.
+/// it closes. A response's write buffer comes out of the arena.
 ///
 /// Initialized in place: `tls_conn` stores pointers into
 /// `tcp_reader`/`tcp_writer`, and `tls_reader`/`tls_writer` store a pointer
@@ -138,6 +139,8 @@ pub const Connection = struct {
     /// While a file is sent as a response body, the file reader borrows
     /// what the reader has free past its buffered bytes.
     read_buffer: []u8,
+    /// How big a write buffer `ensureWriteBuffer` takes; 0 for none.
+    write_buffer_len: usize = 0,
 
     tcp_reader: std.Io.net.Stream.Reader = undefined,
     tcp_writer: std.Io.net.Stream.Writer = undefined,
@@ -238,15 +241,18 @@ pub const Connection = struct {
         self.read_buffer = buffer;
     }
 
-    /// Writes through `buffer` from now on, until `releaseWriteBuffer`.
-    /// Without one, each write goes out as it is made, which is all that
-    /// is written between requests: responses that are one constant string.
-    /// A TLS writer that writes in place has a buffer of its own, inside the
-    /// record being written, and keeps it.
-    pub fn useWriteBuffer(self: *Connection, buffer: []u8) void {
+    /// Writes through a buffer of `write_buffer_len` from `arena` from now
+    /// on, if the writer has none, until `releaseWriteBuffer`, which must
+    /// come before the arena is reset. Without one, each write goes out as
+    /// it is made, which is all that is written outside a response: replies
+    /// that are one constant string. A TLS writer that writes in place has a
+    /// buffer of its own, inside the record being written, and keeps it.
+    pub fn ensureWriteBuffer(self: *Connection, arena: std.mem.Allocator) void {
         if (tls_in_place and self.tls_conn != null) return;
+        if (self.writer.buffer.len != 0 or self.write_buffer_len == 0) return;
         std.debug.assert(self.writer.end == 0);
-        self.writer.buffer = buffer;
+        // Failing that, writes go out unbuffered.
+        self.writer.buffer = arena.alloc(u8, self.write_buffer_len) catch return;
     }
 
     /// Takes the write buffer back, throwing away what it holds. Every
@@ -503,7 +509,7 @@ pub fn Server(comptime App: type) type {
                 .address = undefined,
                 .ready = .unset,
                 ._middleware_registry = .{},
-                .request_buffers = .init(allocator, io, config.request.buffer_size, config.response.write_buffer_size, request_arena_reserve, config.request.arena_retain_limit),
+                .request_buffers = .init(allocator, io, config.request.buffer_size, request_arena_reserve, config.request.arena_retain_limit),
             };
         }
 
@@ -1159,6 +1165,7 @@ pub fn Server(comptime App: type) type {
         ) !void {
             var idle_read_buffer: [idle_read_buffer_len]u8 = undefined;
             connection.useReadBuffer(&idle_read_buffer);
+            connection.write_buffer_len = self.config.response.write_buffer_size;
             var buffers: ?*RequestBuffers = null;
             defer if (buffers) |b| {
                 connection.releaseWriteBuffer();
@@ -1226,7 +1233,6 @@ pub fn Server(comptime App: type) type {
                     const b = try self.request_buffers.acquire(@intFromPtr(connection));
                     buffers = b;
                     connection.useReadBuffer(b.read_buffer);
-                    connection.useWriteBuffer(b.write_buffer);
                     request.arena = b.arena.allocator();
                 }
 
@@ -1419,6 +1425,7 @@ pub fn Server(comptime App: type) type {
 
                 parser.reset();
                 request.reset();
+                connection.releaseWriteBuffer();
                 self.request_buffers.resetArena(buffers.?);
                 connection.rewindReader();
             }
