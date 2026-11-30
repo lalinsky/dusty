@@ -3247,7 +3247,7 @@ fn expectStatusForHeadOfLength(
 // The read buffer is buffer_size + body_read_reserve, and the head is
 // accepted exactly when it fits in buffer_size -- leaving the reserve for the
 // body reader that inherits the rest.
-const head_limit = 16384;
+const head_limit = 15 * 1024;
 const head_buffer_len = head_limit + 1024;
 
 test "Server: a head of exactly the limit is served, body and all" {
