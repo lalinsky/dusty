@@ -255,8 +255,9 @@ pub const ServerConfig = struct {
         /// The most a request's arena keeps once the request is done. A
         /// request that grew it past this, with a large body say, gives
         /// the rest back, so the connection doesn't hold on to that much
-        /// for the next one.
-        arena_retain_limit: usize = 1_048_576,
+        /// for the next one. Never less than the 8K every arena starts
+        /// with, which is all the default keeps.
+        arena_retain_limit: usize = 0,
         /// Undo `Content-Encoding` on request bodies. A coding we cannot
         /// undo fails the read with `error.UnsupportedContentEncoding`
         /// rather than handing the handler bytes it would misread.
