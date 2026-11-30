@@ -72,8 +72,8 @@ pub const TlsCertificate = union(enum) {
     }
 };
 
-/// Kept free past the head in a request's read buffer, which is sized
-/// `buffer_size + body_read_reserve`. `parseHeaders` gives the body reader
+/// Kept free past the head in a read buffer; the default for
+/// `Request.body_read_reserve`. `parseHeaders` gives the body reader
 /// whatever the head did not use, and a body reader with no buffer cannot
 /// read; refusing a head that would eat into this is what makes it a reserve
 /// rather than a hope.
@@ -277,11 +277,15 @@ pub const ServerConfig = struct {
         /// `Response.failure` saying what failed.
         answer_client_errors: bool = true,
         /// Buffer size (bytes) for reading the request head: the request
-        /// line and all headers. This is also the limit on it -- the parsed
-        /// header names and values are slices into this buffer rather than
-        /// copies, so the head is held whole and cannot be read in pieces.
-        /// A head that does not fit is answered with 431.
+        /// line and all headers. The head may use all of it but
+        /// `body_read_reserve`, and that is also the limit on it -- the
+        /// parsed header names and values are slices into this buffer rather
+        /// than copies, so the head is held whole and cannot be read in
+        /// pieces. A head that does not fit is answered with 431.
         buffer_size: usize = 16384,
+        /// How much of `buffer_size` is kept free past the head, for the
+        /// body reader that inherits the rest of the buffer.
+        body_read_reserve: usize = body_read_reserve,
         /// Whether a keep-alive connection keeps the buffer its requests
         /// are read into, and their arena, while it waits for the next one.
         /// Off, it gives them back between requests and takes a set again

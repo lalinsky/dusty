@@ -13,7 +13,6 @@ const Headers = http.Headers;
 const Response = @import("response.zig").Response;
 const ServerConfig = @import("config.zig").ServerConfig;
 const default_listeners = @import("config.zig").default_listeners;
-const body_read_reserve = @import("config.zig").body_read_reserve;
 const RequestBuffersPool = @import("server/request_buffers.zig").RequestBuffersPool;
 const RequestBuffers = @import("server/request_buffers.zig").RequestBuffers;
 const Executor = @import("middleware.zig").Executor;
@@ -504,7 +503,7 @@ pub fn Server(comptime App: type) type {
                 .address = undefined,
                 .ready = .unset,
                 ._middleware_registry = .{},
-                .request_buffers = .init(allocator, io, config.request.buffer_size + body_read_reserve, config.response.write_buffer_size, request_arena_reserve, config.request.arena_retain_limit),
+                .request_buffers = .init(allocator, io, config.request.buffer_size, config.response.write_buffer_size, request_arena_reserve, config.request.arena_retain_limit),
             };
         }
 
