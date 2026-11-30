@@ -14,7 +14,7 @@ const Response = @import("response.zig").Response;
 const ServerConfig = @import("config.zig").ServerConfig;
 const default_listeners = @import("config.zig").default_listeners;
 const body_read_reserve = @import("config.zig").body_read_reserve;
-const RequestBuffersPool = @import("server/request_buffers.zig").RequestBuffersPool;
+const RequestBufferSets = @import("server/request_buffers.zig").RequestBufferSets;
 const RequestBuffers = @import("server/request_buffers.zig").RequestBuffers;
 const Executor = @import("middleware.zig").Executor;
 const Middleware = @import("middleware.zig").Middleware;
@@ -100,10 +100,10 @@ const release_buffers_after_idle_ns = 500 * std.time.ns_per_ms;
 
 /// What a connection reads into while it waits for a request without a set
 /// of request buffers -- its first, or any with
-/// `request.keep_buffers_between_requests` off -- in place of the pooled
+/// `request.keep_buffers_between_requests` off -- in place of the
 /// read buffer it takes once one arrives. An ordinary
 /// head fits, so it moves across in one copy; a longer one is read the rest
-/// of the way into the pooled buffer.
+/// of the way into the request read buffer.
 const idle_read_buffer_len = 1024;
 
 /// An injected TLS module may have no in-place writer; its writer then goes
@@ -112,9 +112,9 @@ const tls_in_place = build_options.use_tls and tls.has_writer_in_place;
 
 /// Owns the reader/writer (and, for TLS, the whole TLS + underlying TCP
 /// layer) and their buffers for one accepted connection. The buffer a
-/// request is read into and its arena are not the connection's: they come
-/// from the server's pool once its first request arrives, and go back when
-/// it closes.
+/// request is read into and its arena are not the connection's: they are
+/// taken from the server's allocator once its first request arrives, and
+/// given back when it goes idle or closes.
 ///
 /// Initialized in place: `tls_conn` stores pointers into
 /// `tcp_reader`/`tcp_writer`, and `tls_reader`/`tls_writer` store a pointer
@@ -440,7 +440,7 @@ pub fn Server(comptime App: type) type {
         addresses: []const Address = &.{},
         ready: std.Io.Event,
         _middleware_registry: std.SinglyLinkedList,
-        request_buffers: RequestBuffersPool,
+        request_buffers: RequestBufferSets,
 
         /// A listener while `run` serves it: the socket, and the TLS
         /// material every connection accepted on it shares.
@@ -499,7 +499,7 @@ pub fn Server(comptime App: type) type {
                 .address = undefined,
                 .ready = .unset,
                 ._middleware_registry = .{},
-                .request_buffers = .init(allocator, io, config.request.buffer_size + body_read_reserve, config.response.write_buffer_size, config.request.arena_size, config.request.arena_retain_limit),
+                .request_buffers = .init(allocator, config.request.buffer_size + body_read_reserve, config.response.write_buffer_size, config.request.arena_size, config.request.arena_retain_limit),
             };
         }
 
@@ -512,7 +512,6 @@ pub fn Server(comptime App: type) type {
                 item.middleware.deinit();
             }
             self.router.deinit();
-            self.request_buffers.deinit();
         }
 
         /// Creates a middleware instance managed by the server.
@@ -1162,7 +1161,7 @@ pub fn Server(comptime App: type) type {
             };
 
             var request: Request = .{
-                // The pooled arena, once a request has arrived.
+                // The request arena, once a request has arrived.
                 .arena = undefined,
                 .io = self.io,
                 .transport = connection.transport(),
@@ -1219,7 +1218,7 @@ pub fn Server(comptime App: type) type {
                 request.started_at = started_at;
 
                 if (buffers == null) {
-                    const b = try self.request_buffers.acquire(@intFromPtr(connection));
+                    const b = try self.request_buffers.acquire();
                     buffers = b;
                     connection.useReadBuffer(b.read_buffer);
                     connection.useWriteBuffer(b.write_buffer);

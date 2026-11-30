@@ -246,7 +246,7 @@ pub const ServerConfig = struct {
         /// decoded rather than what arrived.
         ///
         /// Which is the limit worth enforcing, but note what it costs: a
-        /// request can grow its arena by this much, the pooled arena keeps
+        /// request can grow its arena by this much, the arena keeps
         /// up to `arena_retain_limit` of it, and a compressed request
         /// reaches it for a fraction of the bytes on the wire. Size memory
         /// for `max_connections` of these, not for what a peer has to send
