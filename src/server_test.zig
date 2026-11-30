@@ -1116,7 +1116,7 @@ test "Server: a pipelined head that needs the whole read buffer is served" {
     // be too small for the reserve the body reader is owed.
     var server = dusty.Server(void).init(std.testing.allocator, std.testing.io, .{
         .listeners = loopback,
-        .request = .{ .buffer_size = 1024 },
+        .request = .{ .buffer_size = 2048 },
     }, {});
     defer server.deinit();
     PipelineCtx.setup(&server);
@@ -3036,7 +3036,7 @@ test "Server: a request head too large for the buffer gets 431, not a panic" {
             const stream = try s.address.ip.connect(_io, .{ .mode = .stream });
             defer stream.close(_io);
 
-            // Comfortably past the default buffer_size + body_read_reserve,
+            // Comfortably past the default buffer_size,
             // in one header so max_header_count is not what rejects it. The
             // server answers and hangs up part way through, without reading
             // the rest, so these writes are allowed to fail; what is asserted
@@ -3244,11 +3244,10 @@ fn expectStatusForHeadOfLength(
     }
 }
 
-// The read buffer is buffer_size + body_read_reserve, and the head is
-// accepted exactly when it fits in buffer_size -- leaving the reserve for the
-// body reader that inherits the rest.
-const head_limit = 16384;
-const head_buffer_len = head_limit + 1024;
+// The read buffer is buffer_size, and the head is accepted exactly when it
+// leaves body_read_reserve of it for the body reader that inherits the rest.
+const head_buffer_len = 16384;
+const head_limit = head_buffer_len - 1024;
 
 test "Server: a head of exactly the limit is served, body and all" {
     try expectStatusForHeadOfLength(head_limit, "HTTP/1.1 200 OK\r", "hello");

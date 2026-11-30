@@ -834,7 +834,8 @@ const ParseHeadersError = std.Io.Reader.Error || ParseError ||
 
 /// Parse HTTP headers from a reader and prepare for body reading.
 ///
-/// The head is bounded by `reader.buffer`, less `body_read_reserve`: it is
+/// The head is bounded by `reader.buffer`, less the config's
+/// `body_read_reserve`: it is
 /// never tossed while it is being parsed, because the header slices point
 /// into it, so whatever it does not use is all the body reader will have.
 /// A head is accepted exactly when it fits in that much.
@@ -846,6 +847,7 @@ pub fn parseHeaders(reader: *std.Io.Reader, parser: *RequestParser) ParseHeaders
     // The arena is reset between requests, and may be another pooled set's
     // by the next one, so the headers are allocated for each.
     parser.request.headers = try http.Headers.init(parser.request.arena, parser.request.config.max_header_count);
+    const reserve = parser.request.config.body_read_reserve;
     var parsed_len: usize = 0;
     while (!parser.state.headers_complete) {
         const buffered = reader.buffered();
@@ -866,7 +868,7 @@ pub fn parseHeaders(reader: *std.Io.Reader, parser: *RequestParser) ParseHeaders
         // open, so filling again is the only way forward -- and doing so
         // would eat into the reserve. `fillMore` on a buffer with no room
         // asks its rebase to free a byte that nothing can free, and asserts.
-        if (reader.buffer.len - reader.end < body_read_reserve) return error.HeadersTooLarge;
+        if (reader.buffer.len - reader.end < reserve) return error.HeadersTooLarge;
         reader.fillMore() catch |err| switch (err) {
             error.EndOfStream => {
                 if (parsed_len == 0) return error.EndOfStream;
@@ -880,7 +882,7 @@ pub fn parseHeaders(reader: *std.Io.Reader, parser: *RequestParser) ParseHeaders
     // each time it ran. What is left is all the body reader gets, and
     // `BodyReader.stream` can no more fill a zero-length buffer than the
     // loop above could -- so the head is over the limit either way.
-    if (reader.buffer.len - parsed_len < body_read_reserve) return error.HeadersTooLarge;
+    if (reader.buffer.len - parsed_len < reserve) return error.HeadersTooLarge;
 
     if (parser.state.absolute_form and !std.mem.startsWith(u8, parser.request.url, "/")) {
         const url = parser.request.url;
