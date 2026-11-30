@@ -245,16 +245,22 @@ pub const Connection = struct {
     /// A TLS writer that writes in place has a buffer of its own, inside the
     /// record being written, and keeps it.
     pub fn useWriteBuffer(self: *Connection, buffer: []u8) void {
-        if (tls_in_place and self.tls_conn != null) return;
+        if (self.writesInPlace()) return;
         std.debug.assert(self.writer.end == 0);
         self.writer.buffer = buffer;
+    }
+
+    /// Whether its writer has a buffer of its own: a TLS one that writes
+    /// into the record being sent.
+    pub fn writesInPlace(self: *const Connection) bool {
+        return tls_in_place and self.tls_conn != null;
     }
 
     /// Takes the write buffer back, throwing away what it holds. Every
     /// response is flushed as it ends, so only a failed write leaves
     /// anything, on a connection that is closing.
     pub fn releaseWriteBuffer(self: *Connection) void {
-        if (tls_in_place and self.tls_conn != null) return;
+        if (self.writesInPlace()) return;
         self.writer.buffer = &.{};
         self.writer.end = 0;
     }
@@ -446,6 +452,9 @@ pub fn Server(comptime App: type) type {
         ready: std.Io.Event,
         _middleware_registry: std.SinglyLinkedList,
         request_buffers: RequestBuffersPool,
+        /// Sets without a write buffer, for TLS connections that write into
+        /// the record being sent.
+        tls_request_buffers: RequestBuffersPool,
 
         /// A listener while `run` serves it: the socket, and the TLS
         /// material every connection accepted on it shares.
@@ -505,6 +514,7 @@ pub fn Server(comptime App: type) type {
                 .ready = .unset,
                 ._middleware_registry = .{},
                 .request_buffers = .init(allocator, io, config.request.buffer_size + body_read_reserve, config.response.write_buffer_size, request_arena_reserve, config.request.arena_retain_limit),
+                .tls_request_buffers = .init(allocator, io, config.request.buffer_size + body_read_reserve, 0, request_arena_reserve, config.request.arena_retain_limit),
             };
         }
 
@@ -518,6 +528,11 @@ pub fn Server(comptime App: type) type {
             }
             self.router.deinit();
             self.request_buffers.deinit();
+            self.tls_request_buffers.deinit();
+        }
+
+        fn requestBuffers(self: *Self, connection: *const Connection) *RequestBuffersPool {
+            return if (connection.writesInPlace()) &self.tls_request_buffers else &self.request_buffers;
         }
 
         /// Creates a middleware instance managed by the server.
@@ -1017,7 +1032,7 @@ pub fn Server(comptime App: type) type {
             if (buffers.*) |b| {
                 connection.replaceReadBuffer(idle_read_buffer);
                 connection.releaseWriteBuffer();
-                self.request_buffers.release(b);
+                self.requestBuffers(connection).release(b);
                 buffers.* = null;
             }
             return self.linger(connection, connection.reader, timer);
@@ -1163,7 +1178,7 @@ pub fn Server(comptime App: type) type {
             var buffers: ?*RequestBuffers = null;
             defer if (buffers) |b| {
                 connection.releaseWriteBuffer();
-                self.request_buffers.release(b);
+                self.requestBuffers(connection).release(b);
             };
 
             var request: Request = .{
@@ -1203,7 +1218,7 @@ pub fn Server(comptime App: type) type {
                         if (buffers) |b| {
                             connection.useReadBuffer(&idle_read_buffer);
                             connection.releaseWriteBuffer();
-                            self.request_buffers.release(b);
+                            self.requestBuffers(connection).release(b);
                             buffers = null;
                         }
                     }
@@ -1224,7 +1239,7 @@ pub fn Server(comptime App: type) type {
                 request.started_at = started_at;
 
                 if (buffers == null) {
-                    const b = try self.request_buffers.acquire(@intFromPtr(connection));
+                    const b = try self.requestBuffers(connection).acquire(@intFromPtr(connection));
                     buffers = b;
                     connection.useReadBuffer(b.read_buffer);
                     connection.useWriteBuffer(b.write_buffer);
@@ -1420,7 +1435,7 @@ pub fn Server(comptime App: type) type {
 
                 parser.reset();
                 request.reset();
-                self.request_buffers.resetArena(buffers.?);
+                self.requestBuffers(connection).resetArena(buffers.?);
                 connection.rewindReader();
             }
         }
