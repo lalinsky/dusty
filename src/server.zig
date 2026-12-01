@@ -94,10 +94,13 @@ fn remoteAddress(peer: std.Io.net.IpAddress, headers: *const Headers, trusted_pr
 const ClientAuthRef = tls.ClientAuth;
 
 /// The first buffer of each pooled request arena, so an ordinary request is
-/// served without growing it, less the set's header: with a 16K read buffer
-/// a set is 32K, the most `smp_allocator` serves from a slab. A request that
-/// needs more grows it, and keeps up to `request.arena_retain_limit` more.
+/// served without growing it. A request that needs more grows it, and it
+/// keeps up to `request.arena_retain_limit` in all.
 const request_arena_reserve = 16 * 1024;
+
+/// How long a pooled set of request buffers may sit unused before it is
+/// freed.
+const request_buffers_max_idle: std.Io.Duration = .fromSeconds(30);
 
 /// Requests further apart than this release the connection's request buffers
 /// between them.
@@ -509,7 +512,12 @@ pub fn Server(comptime App: type) type {
                 .address = undefined,
                 .ready = .unset,
                 ._middleware_registry = .{},
-                .request_buffers = .init(allocator, io, config.request.buffer_size, request_arena_reserve, config.request.arena_retain_limit),
+                .request_buffers = .init(io, .{
+                    .allocator = allocator,
+                    .read_buffer_len = config.request.buffer_size,
+                    .arena_capacity = request_arena_reserve,
+                    .arena_retain_limit = config.request.arena_retain_limit,
+                }, .{ .max_idle = request_buffers_max_idle }),
             };
         }
 
@@ -615,6 +623,12 @@ pub fn Server(comptime App: type) type {
             self.ready.set(self.io);
 
             for (active) |*l| log.info("Listening on {f}", .{l.address});
+
+            var trimming: std.Io.Group = .init;
+            defer trimming.cancel(self.io);
+            trimming.concurrent(self.io, trimRequestBuffers, .{self}) catch |err| {
+                log.warn("Failed to spawn the request buffer trimmer, idle buffers are kept until a connection releases some: {}", .{err});
+            };
 
             var connections: std.Io.Group = .init;
             defer {
@@ -998,6 +1012,19 @@ pub fn Server(comptime App: type) type {
             };
         }
 
+        fn releaseBuffers(self: *Self, buffers: *RequestBuffers) void {
+            self.request_buffers.release(buffers, .now(self.io, .awake));
+        }
+
+        /// Frees the pooled request buffers that have sat unused too long,
+        /// which nothing else does while no connection gives any back.
+        fn trimRequestBuffers(self: *Self) std.Io.Cancelable!void {
+            while (true) {
+                try self.io.sleep(request_buffers_max_idle, .awake);
+                self.request_buffers.trim(.now(self.io, .awake));
+            }
+        }
+
         /// Hangs up on a peer whose input was not all read, so the peer
         /// still gets the answer. Closing with input unread makes the kernel
         /// send a reset instead of a FIN, and a peer can throw the buffered
@@ -1022,7 +1049,7 @@ pub fn Server(comptime App: type) type {
             if (buffers.*) |b| {
                 connection.replaceReadBuffer(idle_read_buffer);
                 connection.releaseWriteBuffer();
-                self.request_buffers.release(b);
+                self.releaseBuffers(b);
                 buffers.* = null;
             }
             return self.linger(connection, connection.reader, timer);
@@ -1169,7 +1196,7 @@ pub fn Server(comptime App: type) type {
             var buffers: ?*RequestBuffers = null;
             defer if (buffers) |b| {
                 connection.releaseWriteBuffer();
-                self.request_buffers.release(b);
+                self.releaseBuffers(b);
             };
 
             var request: Request = .{
@@ -1209,7 +1236,7 @@ pub fn Server(comptime App: type) type {
                         if (buffers) |b| {
                             connection.useReadBuffer(&idle_read_buffer);
                             connection.releaseWriteBuffer();
-                            self.request_buffers.release(b);
+                            self.releaseBuffers(b);
                             buffers = null;
                         }
                     }
@@ -1426,7 +1453,7 @@ pub fn Server(comptime App: type) type {
                 parser.reset();
                 request.reset();
                 connection.releaseWriteBuffer();
-                self.request_buffers.resetArena(buffers.?);
+                buffers.?.resetArena(self.config.request.arena_retain_limit);
                 connection.rewindReader();
             }
         }
