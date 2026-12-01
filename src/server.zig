@@ -15,6 +15,7 @@ const ServerConfig = @import("config.zig").ServerConfig;
 const default_listeners = @import("config.zig").default_listeners;
 const RequestBuffersPool = @import("server/request_buffers.zig").RequestBuffersPool;
 const RequestBuffers = @import("server/request_buffers.zig").RequestBuffers;
+const ZlibPool = @import("server/zlib_pool.zig").ZlibPool;
 const Executor = @import("middleware.zig").Executor;
 const Middleware = @import("middleware.zig").Middleware;
 const Transport = @import("transport.zig").Transport;
@@ -141,6 +142,8 @@ pub const Connection = struct {
     read_buffer: []u8,
     /// How big a write buffer `ensureWriteBuffer` takes; 0 for none.
     write_buffer_len: usize = 0,
+    /// Where whole bodies are gzipped; null to gzip them in the arena.
+    zlib_pool: ?*ZlibPool = null,
 
     tcp_reader: std.Io.net.Stream.Reader = undefined,
     tcp_writer: std.Io.net.Stream.Writer = undefined,
@@ -451,6 +454,7 @@ pub fn Server(comptime App: type) type {
         ready: std.Io.Event,
         _middleware_registry: std.SinglyLinkedList,
         request_buffers: RequestBuffersPool,
+        zlib_pool: ZlibPool,
 
         /// A listener while `run` serves it: the socket, and the TLS
         /// material every connection accepted on it shares.
@@ -510,6 +514,7 @@ pub fn Server(comptime App: type) type {
                 .ready = .unset,
                 ._middleware_registry = .{},
                 .request_buffers = .init(allocator, io, config.request.buffer_size, request_arena_reserve, config.request.arena_retain_limit),
+                .zlib_pool = .init(allocator, io, Response.compression_level),
             };
         }
 
@@ -523,6 +528,7 @@ pub fn Server(comptime App: type) type {
             }
             self.router.deinit();
             self.request_buffers.deinit();
+            self.zlib_pool.deinit();
         }
 
         /// Creates a middleware instance managed by the server.
@@ -1166,6 +1172,7 @@ pub fn Server(comptime App: type) type {
             var idle_read_buffer: [idle_read_buffer_len]u8 = undefined;
             connection.useReadBuffer(&idle_read_buffer);
             connection.write_buffer_len = self.config.response.write_buffer_size;
+            if (build_options.compression) connection.zlib_pool = &self.zlib_pool;
             var buffers: ?*RequestBuffers = null;
             defer if (buffers) |b| {
                 connection.releaseWriteBuffer();

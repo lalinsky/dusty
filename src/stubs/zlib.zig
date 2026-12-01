@@ -43,6 +43,12 @@ pub const Compress = struct {
         unreachable;
     }
 
+    pub fn reset(self: *Compress, output: *std.Io.Writer) void {
+        _ = self;
+        _ = output;
+        unreachable;
+    }
+
     pub fn finish(self: *Compress) std.Io.Writer.Error!void {
         _ = self;
         unreachable;

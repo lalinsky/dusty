@@ -1174,7 +1174,7 @@ pub const Response = struct {
 
     /// zlib's levels 4 and up add lazy matching. On JSON bodies of a few KB,
     /// its default of 6 takes half again the CPU of 3 for 12% fewer bytes.
-    const compression_level: zlib.Level = @enumFromInt(3);
+    pub const compression_level: zlib.Level = @enumFromInt(3);
 
     /// A buffered body shorter than this is sent as it is, without trying:
     /// gzip adds 18 bytes of its own.
@@ -1278,6 +1278,15 @@ pub const Response = struct {
         // Sized to the body, and zlib's memory with it: a window much past
         // the body finds nothing more to match.
         const window_bits: u4 = @intCast(std.math.clamp(std.math.log2_int_ceil(usize, len), 9, 15));
+        if (self.conn.zlib_pool) |pool| {
+            const compressor = try pool.acquire(window_bits, &out.interface);
+            defer pool.release(compressor);
+            const gzip = &compressor.gzip;
+            if (self.body_buffer.len() > 0) try self.body_buffer.writeTo(&gzip.writer) else try gzip.writer.writeAll(self.body);
+            try gzip.finish();
+            try out.interface.flush();
+            return compressed;
+        }
         var gzip = try zlib.Compress.init(self.arena, &out.interface, &.{}, .gzip, .{
             .level = compression_level,
             .window_bits = window_bits,
