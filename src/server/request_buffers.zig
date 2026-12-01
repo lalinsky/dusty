@@ -19,22 +19,18 @@ pub const RequestBuffers = struct {
         /// The most an arena keeps once a request is done with it.
         arena_retain_limit: usize,
 
-        pub fn create(h: *Hooks) std.mem.Allocator.Error!*RequestBuffers {
-            const buffers = try h.allocator.create(RequestBuffers);
-            errdefer h.allocator.destroy(buffers);
+        pub fn create(h: *Hooks, buffers: *RequestBuffers) std.mem.Allocator.Error!void {
             const read_buffer = try h.allocator.alloc(u8, h.read_buffer_len);
             errdefer h.allocator.free(read_buffer);
             buffers.* = .{
                 .read_buffer = read_buffer,
                 .arena = try .initCapacity(h.allocator, h.arena_capacity),
             };
-            return buffers;
         }
 
         pub fn destroy(h: *Hooks, buffers: *RequestBuffers) void {
             buffers.arena.deinit();
             h.allocator.free(buffers.read_buffer);
-            h.allocator.destroy(buffers);
         }
 
         pub fn recycle(h: *Hooks, buffers: *RequestBuffers) bool {
@@ -65,8 +61,8 @@ test "RequestBuffersPool: an arena grown past the limit gives the rest back" {
     try std.testing.expectEqual(128, a.read_buffer.len);
     _ = try a.arena.allocator().alloc(u8, 64 * 1024);
     try std.testing.expect(a.arena.queryCapacity() > 16 * 1024);
-    p.release(1, a, .zero);
+    p.release(a, .zero);
     try std.testing.expectEqual(a, try p.acquire(1));
     try std.testing.expectEqual(16 * 1024, a.arena.queryCapacity());
-    p.release(1, a, .zero);
+    p.release(a, .zero);
 }

@@ -10,9 +10,9 @@
 //! nothing, so nothing is destroyed; call `trim` from a timer if it should
 //! shrink then too.
 //!
-//! The idle objects are kept in shards, so that threads mostly take
-//! different locks. The pool keeps its bookkeeping outside the objects,
-//! which it never moves.
+//! Each object is allocated together with the pool's bookkeeping for it,
+//! and never moves. The idle ones are kept in shards, so that threads
+//! mostly take different locks.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -27,12 +27,15 @@ pub const Config = struct {
     max_idle: Io.Duration = .fromSeconds(30),
 };
 
-/// `Hooks` makes and unmakes the objects, and is called from any thread
-/// that acquires or releases, outside the pool's locks. Its functions are
-/// `pub`, or the pool does not see the optional one:
+/// `Hooks` sets up and tears down the objects in the memory the pool
+/// allocates for them, and is called from any thread that acquires or
+/// releases, outside the pool's locks. Its functions are `pub`, or the pool
+/// does not see the optional one:
 ///
-/// - `fn create(*Hooks) !*T`: a new object, when `acquire` finds no idle one.
-/// - `fn destroy(*Hooks, *T) void`: frees an object the pool is done with.
+/// - `fn create(*Hooks, *T) !void`: initializes a new object, when
+///   `acquire` finds no idle one.
+/// - `fn destroy(*Hooks, *T) void`: deinitializes an object the pool is
+///   done with, before the pool frees its memory.
 /// - `fn recycle(*Hooks, *T) bool`, optional: readies an object for its
 ///   next use as it is released. One it returns false for is destroyed.
 pub fn Pool(comptime T: type, comptime Hooks: type, comptime options: Options) type {
@@ -41,51 +44,46 @@ pub fn Pool(comptime T: type, comptime Hooks: type, comptime options: Options) t
         const Self = @This();
 
         hooks: Hooks,
-        /// Holds the shards' bookkeeping, not the objects.
+        /// Allocates the objects.
         allocator: Allocator,
         io: Io,
         max_idle_ns: i64,
         shards: [options.shard_count]Shard = @splat(.{}),
 
-        const Entry = struct { object: *T, released_at: i64 };
+        const ShardIndex = std.math.IntFittingRange(0, options.shard_count - 1);
+
+        const Item = struct {
+            value: T,
+            node: std.DoublyLinkedList.Node = .{},
+            released_at: i64 = 0,
+            /// The shard it was acquired from, and goes back to.
+            shard: ShardIndex,
+        };
 
         const Shard = struct {
             mutex: Io.Mutex = .init,
-            /// The idle objects as a ring, from the one released longest
-            /// ago at `head` to the one released last.
-            ring: []Entry = &.{},
-            head: usize = 0,
+            /// The idle objects, from the one released longest ago to the
+            /// one released last.
+            idle: std.DoublyLinkedList = .{},
             len: usize = 0,
             // Each shard's lock on its own cache line.
             _: void align(std.atomic.cache_line) = {},
 
-            fn push(shard: *Shard, gpa: Allocator, entry: Entry) Allocator.Error!void {
-                if (shard.len == shard.ring.len) {
-                    const ring = try gpa.alloc(Entry, @max(8, shard.ring.len * 2));
-                    for (ring[0..shard.len], 0..) |*e, i| e.* = shard.ring[(shard.head + i) % shard.ring.len];
-                    gpa.free(shard.ring);
-                    shard.ring = ring;
-                    shard.head = 0;
-                }
-                shard.ring[(shard.head + shard.len) % shard.ring.len] = entry;
-                shard.len += 1;
-            }
-
-            fn popLast(shard: *Shard) ?*T {
-                if (shard.len == 0) return null;
+            fn popLast(shard: *Shard) ?*Item {
+                const node = shard.idle.popLast() orelse return null;
                 shard.len -= 1;
-                return shard.ring[(shard.head + shard.len) % shard.ring.len].object;
+                return @fieldParentPtr("node", node);
             }
 
             /// The object released longest ago, if it was released at
             /// `cutoff` or before.
-            fn popStale(shard: *Shard, cutoff: i64) ?*T {
-                if (shard.len == 0) return null;
-                const oldest = shard.ring[shard.head];
-                if (oldest.released_at > cutoff) return null;
-                shard.head = (shard.head + 1) % shard.ring.len;
+            fn popStale(shard: *Shard, cutoff: i64) ?*Item {
+                const node = shard.idle.first orelse return null;
+                const item: *Item = @fieldParentPtr("node", node);
+                if (item.released_at > cutoff) return null;
+                shard.idle.remove(node);
                 shard.len -= 1;
-                return oldest.object;
+                return item;
             }
         };
 
@@ -101,48 +99,50 @@ pub fn Pool(comptime T: type, comptime Hooks: type, comptime options: Options) t
         /// Only once every object is back.
         pub fn deinit(self: *Self) void {
             for (&self.shards) |*shard| {
-                while (shard.popLast()) |object| self.hooks.destroy(object);
-                self.allocator.free(shard.ring);
+                while (shard.popLast()) |item| self.destroy(item);
             }
             self.* = undefined;
         }
 
         /// The idle object released last in the shard `key` picks, or a new
         /// one. Pass the same key for the same client, its connection say,
-        /// to take back the object it gave back, and the same key again to
-        /// `release`.
+        /// to take back the object it gave back.
         pub fn acquire(self: *Self, key: usize) !*T {
-            const shard = self.shardFor(key);
+            const index: ShardIndex = @intCast(std.hash.int(key) % options.shard_count);
+            const shard = &self.shards[index];
             const idle = blk: {
                 shard.mutex.lockUncancelable(self.io);
                 defer shard.mutex.unlock(self.io);
                 break :blk shard.popLast();
             };
-            return idle orelse self.hooks.create();
+            if (idle) |item| return &item.value;
+            const item = try self.allocator.create(Item);
+            errdefer self.allocator.destroy(item);
+            item.* = .{ .value = undefined, .shard = index };
+            try self.hooks.create(&item.value);
+            return &item.value;
         }
 
-        /// Takes `object` back at time `now`, recycled, and destroys the
-        /// shard's oldest idle object if it has been idle too long.
-        pub fn release(self: *Self, key: usize, object: *T, now: Io.Timestamp) void {
+        /// Takes `object` back to the shard it came from at time `now`,
+        /// recycled, and destroys the shard's oldest idle object if it has
+        /// been idle too long.
+        pub fn release(self: *Self, object: *T, now: Io.Timestamp) void {
+            const item: *Item = @alignCast(@fieldParentPtr("value", object));
             if (@hasDecl(Hooks, "recycle") and !self.hooks.recycle(object)) {
-                self.hooks.destroy(object);
+                self.destroy(item);
                 return;
             }
-            const released_at = nanoseconds(now);
-            const shard = self.shardFor(key);
-            var stale: ?*T = null;
-            var unkept: ?*T = null;
-            {
+            item.released_at = nanoseconds(now);
+            const shard = &self.shards[item.shard];
+            const stale = blk: {
                 shard.mutex.lockUncancelable(self.io);
                 defer shard.mutex.unlock(self.io);
-                stale = shard.popStale(released_at -| self.max_idle_ns);
-                // With no room for it, the object is destroyed like a stale one.
-                shard.push(self.allocator, .{ .object = object, .released_at = released_at }) catch {
-                    unkept = object;
-                };
-            }
-            if (stale) |o| self.hooks.destroy(o);
-            if (unkept) |o| self.hooks.destroy(o);
+                const stale = shard.popStale(item.released_at -| self.max_idle_ns);
+                shard.idle.append(&item.node);
+                shard.len += 1;
+                break :blk stale;
+            };
+            if (stale) |s| self.destroy(s);
         }
 
         /// Destroys every object idle for `max_idle` or longer at time `now`.
@@ -155,7 +155,7 @@ pub fn Pool(comptime T: type, comptime Hooks: type, comptime options: Options) t
                         defer shard.mutex.unlock(self.io);
                         break :blk shard.popStale(cutoff);
                     } orelse break;
-                    self.hooks.destroy(stale);
+                    self.destroy(stale);
                 }
             }
         }
@@ -171,8 +171,9 @@ pub fn Pool(comptime T: type, comptime Hooks: type, comptime options: Options) t
             return count;
         }
 
-        fn shardFor(self: *Self, key: usize) *Shard {
-            return &self.shards[std.hash.int(key) % options.shard_count];
+        fn destroy(self: *Self, item: *Item) void {
+            self.hooks.destroy(&item.value);
+            self.allocator.destroy(item);
         }
     };
 }
@@ -184,21 +185,18 @@ fn nanoseconds(t: Io.Timestamp) i64 {
 const testing = std.testing;
 
 const TestHooks = struct {
-    gpa: Allocator,
     created: usize = 0,
     destroyed: usize = 0,
     /// Released objects with a value above this are refused.
     max_value: u32 = std.math.maxInt(u32),
 
-    pub fn create(h: *TestHooks) Allocator.Error!*u32 {
-        const object = try h.gpa.create(u32);
+    pub fn create(h: *TestHooks, object: *u32) error{}!void {
         object.* = 0;
         h.created += 1;
-        return object;
     }
 
     pub fn destroy(h: *TestHooks, object: *u32) void {
-        h.gpa.destroy(object);
+        object.* = undefined;
         h.destroyed += 1;
     }
 
@@ -214,84 +212,91 @@ fn at(seconds: i64) Io.Timestamp {
 }
 
 test "Pool: the object released last is the next one acquired" {
-    var pool: TestPool = .init(testing.allocator, testing.io, .{ .gpa = testing.allocator }, .{});
+    var pool: TestPool = .init(testing.allocator, testing.io, .{}, .{});
     defer pool.deinit();
 
     const a = try pool.acquire(1);
     const b = try pool.acquire(1);
     try testing.expect(a != b);
-    pool.release(1, a, at(0));
-    pool.release(1, b, at(0));
+    pool.release(a, at(0));
+    pool.release(b, at(0));
     try testing.expectEqual(b, try pool.acquire(1));
     try testing.expectEqual(a, try pool.acquire(1));
-    pool.release(1, a, at(0));
-    pool.release(1, b, at(0));
+    pool.release(a, at(0));
+    pool.release(b, at(0));
     try testing.expectEqual(2, pool.idleCount());
     try testing.expectEqual(2, pool.hooks.created);
 }
 
+test "Pool: an object goes back to the shard it came from" {
+    var pool: TestPool = .init(testing.allocator, testing.io, .{}, .{});
+    defer pool.deinit();
+
+    // Two keys that land on different shards.
+    var other: usize = 2;
+    while (std.hash.int(other) % 4 == std.hash.int(@as(usize, 1)) % 4) other += 1;
+
+    const a = try pool.acquire(1);
+    pool.release(a, at(0));
+    const b = try pool.acquire(other);
+    try testing.expect(b != a);
+    pool.release(b, at(0));
+    try testing.expectEqual(a, try pool.acquire(1));
+    pool.release(a, at(0));
+}
+
 test "Pool: an object idle too long is destroyed when another one is released" {
-    var pool: TestPool = .init(testing.allocator, testing.io, .{ .gpa = testing.allocator }, .{ .max_idle = .fromSeconds(30) });
+    var pool: TestPool = .init(testing.allocator, testing.io, .{}, .{ .max_idle = .fromSeconds(30) });
     defer pool.deinit();
 
     const a = try pool.acquire(1);
     const b = try pool.acquire(1);
     const c = try pool.acquire(1);
-    pool.release(1, a, at(0));
-    pool.release(1, b, at(29));
+    pool.release(a, at(0));
+    pool.release(b, at(29));
     try testing.expectEqual(2, pool.idleCount());
-    pool.release(1, c, at(30));
+    pool.release(c, at(30));
     try testing.expectEqual(2, pool.idleCount());
     try testing.expectEqual(1, pool.hooks.destroyed);
     try testing.expectEqual(c, try pool.acquire(1));
     try testing.expectEqual(b, try pool.acquire(1));
-    pool.release(1, b, at(30));
-    pool.release(1, c, at(30));
+    pool.release(b, at(30));
+    pool.release(c, at(30));
 }
 
 test "Pool: trim destroys the objects idle too long" {
-    var pool: TestPool = .init(testing.allocator, testing.io, .{ .gpa = testing.allocator }, .{ .max_idle = .fromSeconds(30) });
+    var pool: TestPool = .init(testing.allocator, testing.io, .{}, .{ .max_idle = .fromSeconds(30) });
     defer pool.deinit();
 
-    // Two keys that land on different shards.
-    var other: usize = 2;
-    while (pool.shardFor(other) == pool.shardFor(1)) other += 1;
-
     const a = try pool.acquire(1);
-    const b = try pool.acquire(other);
-    pool.release(1, a, at(0));
-    pool.release(other, b, at(20));
+    const b = try pool.acquire(2);
+    pool.release(a, at(0));
+    pool.release(b, at(20));
     pool.trim(at(40));
     try testing.expectEqual(1, pool.idleCount());
-    try testing.expectEqual(b, try pool.acquire(other));
-    pool.release(other, b, at(40));
+    try testing.expectEqual(b, try pool.acquire(2));
+    pool.release(b, at(40));
 }
 
 test "Pool: an object recycle refuses is destroyed" {
-    var pool: TestPool = .init(testing.allocator, testing.io, .{ .gpa = testing.allocator, .max_value = 10 }, .{});
+    var pool: TestPool = .init(testing.allocator, testing.io, .{ .max_value = 10 }, .{});
     defer pool.deinit();
 
     const a = try pool.acquire(1);
     a.* = 11;
-    pool.release(1, a, at(0));
+    pool.release(a, at(0));
     try testing.expectEqual(0, pool.idleCount());
     try testing.expectEqual(1, pool.hooks.destroyed);
 }
 
-test "Pool: the idle objects keep their order when the ring grows wrapped around" {
-    var pool: TestPool = .init(testing.allocator, testing.io, .{ .gpa = testing.allocator }, .{ .max_idle = .fromSeconds(1) });
+test "Pool: a failed create frees the memory" {
+    const Failing = struct {
+        pub fn create(_: *@This(), _: *u64) error{Nope}!void {
+            return error.Nope;
+        }
+        pub fn destroy(_: *@This(), _: *u64) void {}
+    };
+    var pool: Pool(u64, Failing, .{}) = .init(testing.allocator, testing.io, .{}, .{});
     defer pool.deinit();
-
-    var objects: [12]*u32 = undefined;
-    for (&objects) |*o| o.* = try pool.acquire(1);
-    // Each of these destroys the one before, so the oldest moves along the ring.
-    for (objects[0..3], 0..) |o, i| pool.release(1, o, at(@intCast(10 * i)));
-    for (objects[3..]) |o| pool.release(1, o, at(20));
-    try testing.expectEqual(10, pool.idleCount());
-    var i: usize = objects.len;
-    while (i > 2) {
-        i -= 1;
-        try testing.expectEqual(objects[i], try pool.acquire(1));
-    }
-    for (objects[2..]) |o| pool.release(1, o, at(20));
+    try testing.expectError(error.Nope, pool.acquire(1));
 }

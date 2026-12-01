@@ -1018,8 +1018,8 @@ pub fn Server(comptime App: type) type {
             };
         }
 
-        fn releaseBuffers(self: *Self, connection: *Connection, buffers: *RequestBuffers) void {
-            self.request_buffers.release(@intFromPtr(connection), buffers, .now(self.io, .awake));
+        fn releaseBuffers(self: *Self, buffers: *RequestBuffers) void {
+            self.request_buffers.release(buffers, .now(self.io, .awake));
         }
 
         /// Frees the pooled request buffers that have sat unused too long,
@@ -1055,7 +1055,7 @@ pub fn Server(comptime App: type) type {
             if (buffers.*) |b| {
                 connection.replaceReadBuffer(idle_read_buffer);
                 connection.releaseWriteBuffer();
-                self.releaseBuffers(connection, b);
+                self.releaseBuffers(b);
                 buffers.* = null;
             }
             return self.linger(connection, connection.reader, timer);
@@ -1203,7 +1203,7 @@ pub fn Server(comptime App: type) type {
             var buffers: ?*RequestBuffers = null;
             defer if (buffers) |b| {
                 connection.releaseWriteBuffer();
-                self.releaseBuffers(connection, b);
+                self.releaseBuffers(b);
             };
 
             var request: Request = .{
@@ -1243,7 +1243,7 @@ pub fn Server(comptime App: type) type {
                         if (buffers) |b| {
                             connection.useReadBuffer(&idle_read_buffer);
                             connection.releaseWriteBuffer();
-                            self.releaseBuffers(connection, b);
+                            self.releaseBuffers(b);
                             buffers = null;
                         }
                     }
