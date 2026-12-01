@@ -4,11 +4,12 @@
 //! connections opening and closing at once mostly take different locks.
 
 const std = @import("std");
+const Arena = @import("../Arena.zig");
 
 /// A request's read and write buffers and arena, in one allocation with
 /// this header.
 pub const RequestBuffers = struct {
-    arena: std.heap.ArenaAllocator,
+    arena: Arena,
     read_buffer: []u8,
     write_buffer: []u8,
     node: std.SinglyLinkedList.Node = .{},
@@ -76,7 +77,7 @@ pub const RequestBuffersPool = struct {
     /// Empties a set's arena for the next request, keeping at most
     /// `arena_retain_limit` of it.
     pub fn resetArena(self: *const RequestBuffersPool, buffers: *RequestBuffers) void {
-        _ = buffers.arena.reset(.{ .retain_with_limit = self.arena_retain_limit });
+        buffers.arena.reset(.{ .retain_with_limit = self.arena_retain_limit });
     }
 
     /// Gives a set back to the shard it was taken from, its arena reset.
@@ -99,10 +100,7 @@ pub const RequestBuffersPool = struct {
             .write_buffer = memory[@sizeOf(RequestBuffers) + read_buffer.len ..],
         };
         errdefer self.destroy(buffers);
-        // Reset keeps the memory, as one node the requests are then carved
-        // from.
-        _ = try buffers.arena.allocator().alloc(u8, self.arena_reserve);
-        _ = buffers.arena.reset(.retain_capacity);
+        buffers.arena = try .initCapacity(self.allocator, self.arena_reserve);
         return buffers;
     }
 
