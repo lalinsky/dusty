@@ -516,7 +516,7 @@ pub fn Server(comptime App: type) type {
                 .address = undefined,
                 .ready = .unset,
                 ._middleware_registry = .{},
-                .request_buffers = .init(allocator, io, .{
+                .request_buffers = .init(io, .{
                     .allocator = allocator,
                     .read_buffer_len = config.request.buffer_size,
                     .arena_capacity = request_arena_reserve,

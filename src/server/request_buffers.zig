@@ -6,7 +6,9 @@ const std = @import("std");
 const Arena = @import("../Arena.zig");
 const pool = @import("../pool.zig");
 
+/// Allocated as one with its read buffer, which follows it.
 pub const RequestBuffers = struct {
+    pool_node: RequestBuffersPool.Node = .{},
     read_buffer: []u8,
     arena: Arena,
 
@@ -19,23 +21,30 @@ pub const RequestBuffers = struct {
         /// The most an arena keeps once a request is done with it.
         arena_retain_limit: usize,
 
-        pub fn create(h: *Hooks, buffers: *RequestBuffers) std.mem.Allocator.Error!void {
-            const read_buffer = try h.allocator.alloc(u8, h.read_buffer_len);
-            errdefer h.allocator.free(read_buffer);
+        pub fn create(h: *Hooks) std.mem.Allocator.Error!*RequestBuffers {
+            const memory = try h.allocator.alignedAlloc(u8, .of(RequestBuffers), h.blockLen());
+            errdefer h.allocator.free(memory);
+            const buffers: *RequestBuffers = @ptrCast(memory.ptr);
             buffers.* = .{
-                .read_buffer = read_buffer,
+                .read_buffer = memory[@sizeOf(RequestBuffers)..],
                 .arena = try .initCapacity(h.allocator, h.arena_capacity),
             };
+            return buffers;
         }
 
         pub fn destroy(h: *Hooks, buffers: *RequestBuffers) void {
             buffers.arena.deinit();
-            h.allocator.free(buffers.read_buffer);
+            const base: [*]align(@alignOf(RequestBuffers)) u8 = @ptrCast(buffers);
+            h.allocator.free(base[0..h.blockLen()]);
         }
 
         pub fn recycle(h: *Hooks, buffers: *RequestBuffers) bool {
             buffers.resetArena(h.arena_retain_limit);
             return true;
+        }
+
+        fn blockLen(h: *const Hooks) usize {
+            return @sizeOf(RequestBuffers) + h.read_buffer_len;
         }
     };
 
@@ -49,7 +58,7 @@ pub const RequestBuffers = struct {
 pub const RequestBuffersPool = pool.Pool(RequestBuffers, RequestBuffers.Hooks, .{});
 
 test "RequestBuffersPool: an arena grown past the limit gives the rest back" {
-    var p: RequestBuffersPool = .init(std.testing.allocator, std.testing.io, .{
+    var p: RequestBuffersPool = .init(std.testing.io, .{
         .allocator = std.testing.allocator,
         .read_buffer_len = 128,
         .arena_capacity = 4096,
