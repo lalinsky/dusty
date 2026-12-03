@@ -112,10 +112,7 @@ const idle_read_buffer_len = 1024;
 const tls_in_place = build_options.use_tls and tls.has_writer_in_place;
 
 /// Owns the reader/writer (and, for TLS, the whole TLS + underlying TCP
-/// layer) and their buffers for one accepted connection. The buffer a
-/// request is read into and its arena are not the connection's: they come
-/// from the server's pool once its first request arrives, and go back when
-/// it closes.
+/// layer) and their buffers for one accepted connection.
 ///
 /// Initialized in place: `tls_conn` stores pointers into
 /// `tcp_reader`/`tcp_writer`, and `tls_reader`/`tls_writer` store a pointer
@@ -127,7 +124,13 @@ pub const Connection = struct {
     allocator: std.mem.Allocator,
 
     /// The TLS record buffers, under TLS; empty otherwise.
-    buffers: []u8,
+    tls_buffers: []u8,
+    /// Taken from the server's pool when a request arrives, and given back
+    /// when the connection goes idle or closes.
+    request_buffers: ?*RequestBuffers = null,
+    /// Whether the connection is counted in the server's `busy`. It is from
+    /// accept, so a handshake in progress is waited for like a request.
+    busy: bool = true,
     /// Where request heads are read, set with `useReadBuffer`. The parsed
     /// headers are slices into it, and what a head does not use is what the
     /// body reader reads into, so the reader's view of it shrinks as a
@@ -169,10 +172,10 @@ pub const Connection = struct {
             .io = io,
             .stream = stream,
             .allocator = allocator,
-            .buffers = &.{},
+            .tls_buffers = &.{},
             .read_buffer = &.{},
         };
-        self.buffers = try allocator.alloc(u8, tls_buffers_len);
+        self.tls_buffers = try allocator.alloc(u8, tls_buffers_len);
     }
 
     pub fn initPlain(
@@ -201,8 +204,8 @@ pub const Connection = struct {
         try self.init(allocator, io, stream, tls.input_buffer_len + tls.output_buffer_len);
 
         // The tls.Connection points into these for the whole connection.
-        const tcp_read_buffer = self.buffers[0..tls.input_buffer_len];
-        const tcp_write_buffer = self.buffers[tls.input_buffer_len..][0..tls.output_buffer_len];
+        const tcp_read_buffer = self.tls_buffers[0..tls.input_buffer_len];
+        const tcp_write_buffer = self.tls_buffers[tls.input_buffer_len..][0..tls.output_buffer_len];
 
         self.tcp_reader = stream.reader(io, tcp_read_buffer);
         self.tcp_writer = stream.writer(io, tcp_write_buffer);
@@ -289,7 +292,7 @@ pub const Connection = struct {
             .io = std.testing.io,
             .stream = undefined,
             .allocator = undefined,
-            .buffers = &.{},
+            .tls_buffers = &.{},
             .read_buffer = &.{},
             .reader = undefined,
             .writer = w,
@@ -304,7 +307,7 @@ pub const Connection = struct {
             if (self.tls_conn) |*c| tls.deinitConnection(c);
             self.tls_conn = null;
         }
-        self.allocator.free(self.buffers);
+        self.allocator.free(self.tls_buffers);
     }
 
     /// The protocol the client and server agreed on through ALPN, or null
@@ -885,6 +888,23 @@ pub fn Server(comptime App: type) type {
             if (was.count == 1) self.io.futexWake(Busy, &self.busy.raw, 1);
         }
 
+        fn markIdle(self: *Self, connection: *Connection) void {
+            std.debug.assert(connection.busy);
+            connection.busy = false;
+            self.finishRequest();
+        }
+
+        /// False when the drain is on, and the connection stays idle.
+        fn markBusy(self: *Self, connection: *Connection) bool {
+            const was = self.busy.fetchAdd(.{ .count = 1 }, .acq_rel);
+            if (was.draining) {
+                self.finishRequest();
+                return false;
+            }
+            connection.busy = true;
+            return true;
+        }
+
         const RequestWait = enum {
             arrived,
             peer_gone,
@@ -900,13 +920,12 @@ pub fn Server(comptime App: type) type {
         /// A connection without request buffers reads into a small buffer on
         /// this frame, and takes a set once a request arrives. Kept off the
         /// request path so the two don't add up on the stack.
-        noinline fn waitForRequest(self: *Self, connection: *Connection, busy: *bool, buffers: *?*RequestBuffers) !RequestWait {
+        noinline fn waitForRequest(self: *Self, connection: *Connection) !RequestWait {
             var idle_read_buffer: [idle_read_buffer_len]u8 = undefined;
-            if (buffers.* == null) connection.replaceReadBuffer(&idle_read_buffer);
-            defer if (buffers.* == null) connection.replaceReadBuffer(&.{});
+            if (connection.request_buffers == null) connection.replaceReadBuffer(&idle_read_buffer);
+            defer if (connection.request_buffers == null) connection.replaceReadBuffer(&.{});
 
-            busy.* = false;
-            self.finishRequest();
+            self.markIdle(connection);
 
             connection.reader.fillMore() catch |err| switch (err) {
                 error.EndOfStream => return .peer_gone,
@@ -919,31 +938,30 @@ pub fn Server(comptime App: type) type {
                 },
             };
 
-            const was = self.busy.fetchAdd(.{ .count = 1 }, .acq_rel);
-            busy.* = true;
-            if (was.draining) {
-                busy.* = false;
-                self.finishRequest();
+            if (!self.markBusy(connection)) {
                 sendBareStatus(connection, "503 Service Unavailable") catch
                     return connection.getWriteError() orelse error.Unexpected;
                 return .refused;
             }
 
-            if (buffers.* == null) {
-                const b = try self.request_buffers.acquire(@intFromPtr(connection));
-                connection.useReadBuffer(b.read_buffer);
-                connection.useWriteBuffer(b.write_buffer);
-                buffers.* = b;
-            }
+            try self.acquireBuffers(connection);
             return .arrived;
         }
 
-        fn releaseBuffers(self: *Self, connection: *Connection, buffers: *?*RequestBuffers) void {
-            const b = buffers.* orelse return;
+        fn acquireBuffers(self: *Self, connection: *Connection) !void {
+            if (connection.request_buffers != null) return;
+            const b = try self.request_buffers.acquire(@intFromPtr(connection));
+            connection.useReadBuffer(b.read_buffer);
+            connection.useWriteBuffer(b.write_buffer);
+            connection.request_buffers = b;
+        }
+
+        fn releaseBuffers(self: *Self, connection: *Connection) void {
+            const b = connection.request_buffers orelse return;
             connection.replaceReadBuffer(&.{});
             connection.releaseWriteBuffer();
             self.request_buffers.release(b);
-            buffers.* = null;
+            connection.request_buffers = null;
         }
 
         fn handleConnectionWrapper(self: *Self, l: *ActiveListener, stream: std.Io.net.Stream) std.Io.Cancelable!void {
@@ -1009,8 +1027,8 @@ pub fn Server(comptime App: type) type {
         ///
         /// Throwing input away needs no request buffers, so the set is given
         /// back first.
-        fn lingeringClose(self: *Self, connection: *Connection, timer: *Timer, buffers: *?*RequestBuffers) !void {
-            self.releaseBuffers(connection, buffers);
+        fn lingeringClose(self: *Self, connection: *Connection, timer: *Timer) !void {
+            self.releaseBuffers(connection);
             var discard_buffer: [idle_read_buffer_len]u8 = undefined;
             connection.replaceReadBuffer(&discard_buffer);
             defer connection.replaceReadBuffer(&.{});
@@ -1042,14 +1060,10 @@ pub fn Server(comptime App: type) type {
         fn handleConnection(self: *Self, l: *ActiveListener, stream: std.Io.net.Stream, watch: ?*Watch) !void {
             defer self.releaseConnectionSlot();
 
-            // Counted since accept, so a handshake in progress is waited for
-            // like a request. Handed back and taken again in `waitForRequest`.
-            var busy = true;
-            defer if (busy) self.finishRequest();
+            var connection: Connection = undefined;
+            defer if (connection.busy) self.finishRequest();
 
             defer stream.close(self.io);
-
-            var connection: Connection = undefined;
             defer connection.deinit();
 
             var timer: Timer = .init(watch);
@@ -1117,12 +1131,12 @@ pub fn Server(comptime App: type) type {
                         };
                     }
 
-                    return self.serveRequests(l, &connection, &timer, &busy);
+                    return self.serveRequests(l, &connection, &timer);
                 }
             }
 
             try connection.initPlain(self.allocator, self.io, stream);
-            return self.serveRequests(l, &connection, &timer, &busy);
+            return self.serveRequests(l, &connection, &timer);
         }
 
         /// Whether the peer sent, or may still send, input that was not
@@ -1150,18 +1164,16 @@ pub fn Server(comptime App: type) type {
             l: *const ActiveListener,
             connection: *Connection,
             timer: *Timer,
-            busy: *bool,
         ) !void {
-            var buffers: ?*RequestBuffers = null;
-            defer self.releaseBuffers(connection, &buffers);
+            defer self.releaseBuffers(connection);
 
             // The first request is waited for under the request deadline,
             // which runs from accept.
             self.armTimer(timer, self.config.timeout.request);
-            switch (try self.waitForRequest(connection, busy, &buffers)) {
+            switch (try self.waitForRequest(connection)) {
                 .arrived => {},
                 .peer_gone => return,
-                .refused => return self.lingeringClose(connection, timer, &buffers),
+                .refused => return self.lingeringClose(connection, timer),
             }
 
             var request_count: usize = 0;
@@ -1173,25 +1185,25 @@ pub fn Server(comptime App: type) type {
                 const idle = request_count == 1 or last_started_at.durationTo(started_at).nanoseconds > release_buffers_after_idle_ns;
                 last_started_at = started_at;
 
-                switch (try self.handleRequest(l, connection, timer, buffers.?, started_at, request_count)) {
+                switch (try self.handleRequest(l, connection, timer, started_at, request_count)) {
                     .keep_alive => {
-                        self.request_buffers.resetArena(buffers.?);
+                        self.request_buffers.resetArena(connection.request_buffers.?);
                         connection.rewindReader();
                     },
                     .close => return,
-                    .close_lingering => return self.lingeringClose(connection, timer, &buffers),
+                    .close_lingering => return self.lingeringClose(connection, timer),
                 }
 
                 // A request pipelined behind the last one is already here.
                 if (connection.reader.bufferedLen() == 0) {
                     if (idle or !self.config.request.keep_buffers_between_requests) {
-                        self.releaseBuffers(connection, &buffers);
+                        self.releaseBuffers(connection);
                     }
                     self.armTimer(timer, self.config.timeout.keepalive);
-                    switch (try self.waitForRequest(connection, busy, &buffers)) {
+                    switch (try self.waitForRequest(connection)) {
                         .arrived => {},
                         .peer_gone => return,
-                        .refused => return self.lingeringClose(connection, timer, &buffers),
+                        .refused => return self.lingeringClose(connection, timer),
                     }
                 }
                 self.armTimer(timer, self.config.timeout.request);
@@ -1207,12 +1219,11 @@ pub fn Server(comptime App: type) type {
             l: *const ActiveListener,
             connection: *Connection,
             timer: *Timer,
-            buffers: *RequestBuffers,
             started_at: std.Io.Timestamp,
             request_count: usize,
         ) !RequestOutcome {
             var request: Request = .{
-                .arena = buffers.arena.allocator(),
+                .arena = connection.request_buffers.?.arena.allocator(),
                 .io = self.io,
                 .transport = connection.transport(),
                 .parser = undefined,
