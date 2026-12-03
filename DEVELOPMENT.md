@@ -15,13 +15,11 @@
    ```sh
    git switch llhttp-upstream
    R=llhttp-release-vX.Y.Z
-   cp $R/include/llhttp.h $R/src/llhttp.c $R/src/api.c $R/src/http.c $R/LICENSE src/llhttp/
+   cp $R/include/llhttp.h $R/src/*.c $R/src/*.h $R/LICENSE src/llhttp/
    git add src/llhttp
    git commit -m "Import llhttp X.Y.Z from upstream"
    git push origin llhttp-upstream
    ```
-
-   Copy only those files. `build.zig` compiles `llhttp.c`, `api.c` and `http.c` and translates `llhttp.h`. Since 9.5.0 the release also ships `llhttp_sse42.c` and `llhttp_sse42_rename.h`, for a second SSE 4.2 build of the parser. dusty doesn't use them: that path is enabled only with `LLHTTP_SSE42_DISPATCH`, and a build for a CPU with SSE 4.2 already uses those instructions in the regular parser.
 
 3. Merge it into a branch off `main`:
 
