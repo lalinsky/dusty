@@ -1322,7 +1322,27 @@ fn expectUnsupportedTransferEncoding(comptime response: []const u8) !void {
 test "Client: a transfer coding other than a lone chunked is rejected" {
     try expectUnsupportedTransferEncoding("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n");
     try expectUnsupportedTransferEncoding("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n");
-    try expectUnsupportedTransferEncoding("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\t\r\n\r\n2\r\nok\r\n0\r\n\r\n");
+}
+
+test "Client: chunked followed by whitespace is a lone chunked" {
+    const io = std.testing.io;
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    var peer_future = try io.concurrent(twoResponsePeer("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\t\r\n\r\n2\r\nok\r\n0\r\n\r\n", "").run, .{ &listener, io });
+    defer peer_future.cancel(io);
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/", .{port});
+    var client = dusty.Client.init(std.testing.allocator, io, .{});
+    defer client.deinit();
+
+    var resp = try client.fetch(url, .{});
+    defer resp.deinit();
+    try std.testing.expectEqualStrings("ok", (try resp.body()).?);
+    peer_future.cancel(io);
 }
 
 test "Client: an HTTP/1.0 response with Transfer-Encoding is not pooled" {
