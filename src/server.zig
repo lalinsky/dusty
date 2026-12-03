@@ -1155,35 +1155,22 @@ pub fn Server(comptime App: type) type {
             var buffers: ?*RequestBuffers = null;
             defer self.releaseBuffers(connection, &buffers);
 
+            // The first request is waited for under the request deadline,
+            // which runs from accept.
+            self.armTimer(timer, self.config.timeout.request);
+            switch (try self.waitForRequest(connection, busy, &buffers)) {
+                .arrived => {},
+                .peer_gone => return,
+                .refused => return self.lingeringClose(connection, timer, &buffers),
+            }
+
             var request_count: usize = 0;
-            // A new connection releases its buffers after the first request.
             var last_started_at: std.Io.Timestamp = .zero;
-            var idle = true;
 
             while (true) {
-                // Nothing buffered means the next request has not begun.
-                // The first is waited for under the request deadline, which
-                // runs from accept; a later one under the keepalive
-                // deadline, and its request deadline runs from arrival. A
-                // request pipelined behind the last one is already here.
-                const first = request_count == 0;
-                if (connection.reader.bufferedLen() == 0) {
-                    if (!self.config.request.keep_buffers_between_requests or idle) {
-                        self.releaseBuffers(connection, &buffers);
-                    }
-                    self.armTimer(timer, if (first) self.config.timeout.request else self.config.timeout.keepalive);
-                    switch (try self.waitForRequest(connection, busy, &buffers)) {
-                        .arrived => {},
-                        .peer_gone => return,
-                        // The request it refused was not read.
-                        .refused => return self.lingeringClose(connection, timer, &buffers),
-                    }
-                }
-                if (!first) self.armTimer(timer, self.config.timeout.request);
                 request_count += 1;
-
                 const started_at = std.Io.Timestamp.now(self.io, .real);
-                if (!first) idle = last_started_at.durationTo(started_at).nanoseconds > release_buffers_after_idle_ns;
+                const idle = request_count == 1 or last_started_at.durationTo(started_at).nanoseconds > release_buffers_after_idle_ns;
                 last_started_at = started_at;
 
                 switch (try self.handleRequest(l, connection, timer, buffers.?, started_at, request_count)) {
@@ -1194,6 +1181,20 @@ pub fn Server(comptime App: type) type {
                     .close => return,
                     .close_lingering => return self.lingeringClose(connection, timer, &buffers),
                 }
+
+                // A request pipelined behind the last one is already here.
+                if (connection.reader.bufferedLen() == 0) {
+                    if (idle or !self.config.request.keep_buffers_between_requests) {
+                        self.releaseBuffers(connection, &buffers);
+                    }
+                    self.armTimer(timer, self.config.timeout.keepalive);
+                    switch (try self.waitForRequest(connection, busy, &buffers)) {
+                        .arrived => {},
+                        .peer_gone => return,
+                        .refused => return self.lingeringClose(connection, timer, &buffers),
+                    }
+                }
+                self.armTimer(timer, self.config.timeout.request);
             }
         }
 
