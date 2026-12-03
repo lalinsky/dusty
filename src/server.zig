@@ -102,12 +102,9 @@ const request_arena_reserve = 8 * 1024;
 /// between them.
 const release_buffers_after_idle_ns = 500 * std.time.ns_per_ms;
 
-/// What a connection reads into while it waits for a request without a set
-/// of request buffers -- its first, or any with
-/// `request.keep_buffers_between_requests` off -- in place of the pooled
-/// read buffer it takes once one arrives. An ordinary
-/// head fits, so it moves across in one copy; a longer one is read the rest
-/// of the way into the pooled buffer.
+/// What a connection without request buffers reads the start of a request
+/// into before it takes a set. An ordinary head fits, so it moves across in
+/// one copy.
 const idle_read_buffer_len = 1024;
 
 /// An injected TLS module may have no in-place writer; its writer then goes
@@ -899,7 +896,15 @@ pub fn Server(comptime App: type) type {
         /// Waits for the first byte of a request, with nothing in flight:
         /// the drain does not wait for a connection here, and the cancel
         /// that follows it closes the socket cleanly.
-        fn waitForRequest(self: *Self, connection: *Connection, busy: *bool) !RequestWait {
+        ///
+        /// A connection without request buffers reads into a small buffer on
+        /// this frame, and takes a set once a request arrives. Kept off the
+        /// request path so the two don't add up on the stack.
+        noinline fn waitForRequest(self: *Self, connection: *Connection, busy: *bool, buffers: *?*RequestBuffers) !RequestWait {
+            var idle_read_buffer: [idle_read_buffer_len]u8 = undefined;
+            if (buffers.* == null) connection.replaceReadBuffer(&idle_read_buffer);
+            defer if (buffers.* == null) connection.replaceReadBuffer(&.{});
+
             busy.* = false;
             self.finishRequest();
 
@@ -923,7 +928,22 @@ pub fn Server(comptime App: type) type {
                     return connection.getWriteError() orelse error.Unexpected;
                 return .refused;
             }
+
+            if (buffers.* == null) {
+                const b = try self.request_buffers.acquire(@intFromPtr(connection));
+                connection.useReadBuffer(b.read_buffer);
+                connection.useWriteBuffer(b.write_buffer);
+                buffers.* = b;
+            }
             return .arrived;
+        }
+
+        fn releaseBuffers(self: *Self, connection: *Connection, buffers: *?*RequestBuffers) void {
+            const b = buffers.* orelse return;
+            connection.replaceReadBuffer(&.{});
+            connection.releaseWriteBuffer();
+            self.request_buffers.release(b);
+            buffers.* = null;
         }
 
         fn handleConnectionWrapper(self: *Self, l: *ActiveListener, stream: std.Io.net.Stream) std.Io.Cancelable!void {
@@ -988,20 +1008,12 @@ pub fn Server(comptime App: type) type {
         /// time for the peer to read the answer before a reset can arrive.
         ///
         /// Throwing input away needs no request buffers, so the set is given
-        /// back first and the reads go through `idle_read_buffer`.
-        fn lingeringClose(
-            self: *Self,
-            connection: *Connection,
-            timer: *Timer,
-            idle_read_buffer: []u8,
-            buffers: *?*RequestBuffers,
-        ) !void {
-            if (buffers.*) |b| {
-                connection.replaceReadBuffer(idle_read_buffer);
-                connection.releaseWriteBuffer();
-                self.request_buffers.release(b);
-                buffers.* = null;
-            }
+        /// back first.
+        fn lingeringClose(self: *Self, connection: *Connection, timer: *Timer, buffers: *?*RequestBuffers) !void {
+            self.releaseBuffers(connection, buffers);
+            var discard_buffer: [idle_read_buffer_len]u8 = undefined;
+            connection.replaceReadBuffer(&discard_buffer);
+            defer connection.replaceReadBuffer(&.{});
             return self.linger(connection, connection.reader, timer);
         }
 
@@ -1105,12 +1117,12 @@ pub fn Server(comptime App: type) type {
                         };
                     }
 
-                    return self.handleRequests(l, &connection, &timer, &busy);
+                    return self.serveRequests(l, &connection, &timer, &busy);
                 }
             }
 
             try connection.initPlain(self.allocator, self.io, stream);
-            return self.handleRequests(l, &connection, &timer, &busy);
+            return self.serveRequests(l, &connection, &timer, &busy);
         }
 
         /// Whether the peer sent, or may still send, input that was not
@@ -1133,40 +1145,15 @@ pub fn Server(comptime App: type) type {
         /// parsed, served and answered before the next is looked at, so
         /// pipelined requests are answered in order without any more
         /// machinery than a keepalive connection needs.
-        fn handleRequests(
+        fn serveRequests(
             self: *Self,
-            l: *ActiveListener,
+            l: *const ActiveListener,
             connection: *Connection,
             timer: *Timer,
             busy: *bool,
         ) !void {
-            var idle_read_buffer: [idle_read_buffer_len]u8 = undefined;
-            connection.useReadBuffer(&idle_read_buffer);
             var buffers: ?*RequestBuffers = null;
-            defer if (buffers) |b| {
-                connection.releaseWriteBuffer();
-                self.request_buffers.release(b);
-            };
-
-            var request: Request = .{
-                // The pooled arena, once a request has arrived.
-                .arena = undefined,
-                .io = self.io,
-                .transport = connection.transport(),
-                .parser = undefined,
-                .config = self.config.request,
-                .remote_address = connection.stream.socket.address,
-                .listener = l,
-                .secure = build_options.use_tls and l.tls_auth != null,
-                ._timeout_context = timer,
-                ._set_timeout = setRequestTimeout,
-            };
-
-            var parser: RequestParser = undefined;
-            try parser.init(&request);
-            defer parser.deinit();
-
-            request.parser = &parser;
+            defer self.releaseBuffers(connection, &buffers);
 
             var request_count: usize = 0;
             // A new connection releases its buffers after the first request.
@@ -1182,19 +1169,14 @@ pub fn Server(comptime App: type) type {
                 const first = request_count == 0;
                 if (connection.reader.bufferedLen() == 0) {
                     if (!self.config.request.keep_buffers_between_requests or idle) {
-                        if (buffers) |b| {
-                            connection.useReadBuffer(&idle_read_buffer);
-                            connection.releaseWriteBuffer();
-                            self.request_buffers.release(b);
-                            buffers = null;
-                        }
+                        self.releaseBuffers(connection, &buffers);
                     }
                     self.armTimer(timer, if (first) self.config.timeout.request else self.config.timeout.keepalive);
-                    switch (try self.waitForRequest(connection, busy)) {
+                    switch (try self.waitForRequest(connection, busy, &buffers)) {
                         .arrived => {},
                         .peer_gone => return,
                         // The request it refused was not read.
-                        .refused => return self.lingeringClose(connection, timer, &idle_read_buffer, &buffers),
+                        .refused => return self.lingeringClose(connection, timer, &buffers),
                     }
                 }
                 if (!first) self.armTimer(timer, self.config.timeout.request);
@@ -1203,208 +1185,235 @@ pub fn Server(comptime App: type) type {
                 const started_at = std.Io.Timestamp.now(self.io, .real);
                 if (!first) idle = last_started_at.durationTo(started_at).nanoseconds > release_buffers_after_idle_ns;
                 last_started_at = started_at;
-                request.started_at = started_at;
 
-                if (buffers == null) {
-                    const b = try self.request_buffers.acquire(@intFromPtr(connection));
-                    buffers = b;
-                    connection.useReadBuffer(b.read_buffer);
-                    connection.useWriteBuffer(b.write_buffer);
-                    request.arena = b.arena.allocator();
-                }
-
-                parseHeaders(connection.reader, &parser) catch |err| {
-                    const status = switch (err) {
-                        error.EndOfStream => return,
-                        error.IncompleteRequest => {
-                            log.debug("Request head cut short by peer", .{});
-                            return;
-                        },
-                        error.ReadFailed => return connection.getReadError() orelse error.Unexpected,
-                        error.OutOfMemory => return error.OutOfMemory,
-                        error.HeadersTooLarge => blk: {
-                            log.debug("Request head did not fit in {d} bytes", .{self.config.request.buffer_size});
-                            break :blk if (parser.state.has_url) "431 Request Header Fields Too Large" else "414 URI Too Long";
-                        },
-                        error.TooManyHeaders => blk: {
-                            log.debug("Request had more than {d} headers", .{self.config.request.max_header_count});
-                            break :blk "431 Request Header Fields Too Large";
-                        },
-                        error.UnsupportedVersion => blk: {
-                            log.debug("Request had an unsupported HTTP version", .{});
-                            break :blk "505 HTTP Version Not Supported";
-                        },
-                        error.UnsupportedTransferEncoding => blk: {
-                            log.debug("Request had an unsupported transfer coding", .{});
-                            break :blk "501 Not Implemented";
-                        },
-                        error.InvalidMethod,
-                        error.InvalidUrl,
-                        error.InvalidHeaderToken,
-                        error.InvalidHeaderValue,
-                        error.InvalidVersion,
-                        error.InvalidStatus,
-                        error.InvalidChunkSize,
-                        error.UnexpectedContentLength,
-                        error.ClosedConnection,
-                        error.ChunkFramingTooLarge,
-                        error.InvalidHost,
-                        error.ParseFailed,
-                        => blk: {
-                            log.debug("Malformed request head: {}", .{err});
-                            break :blk "400 Bad Request";
-                        },
-                    };
-                    sendBareStatus(connection, status) catch
-                        return connection.getWriteError() orelse error.Unexpected;
-                    return self.lingeringClose(connection, timer, &idle_read_buffer, &buffers);
-                };
-
-                // This is per request, not per connection: a keepalive
-                // connection may carry a different forwarding chain on every
-                // request. Starting from the socket peer also makes an absent
-                // or invalid chain fail closed instead of retaining the last
-                // request's forwarded address.
-                request.remote_address = remoteAddress(
-                    connection.stream.socket.address,
-                    &request.headers,
-                    self.config.trusted_proxy_hops,
-                );
-
-                log.debug("Received: {f} {s}", .{ request.method, request.url });
-
-                var response = try Response.init(&request, connection, self.config.request.max_header_count);
-                defer response.deinit();
-                response.head = request.method == .head;
-                response.http10 = request.version_major == 1 and request.version_minor == 0;
-                request.response = &response;
-
-                // Handle Expect header (100-continue)
-                if (request.headers.get("Expect")) |expect| {
-                    if (std.ascii.eqlIgnoreCase(expect, "100-continue")) {
-                        // RFC 9110 10.1.1: ignored in an HTTP/1.0 request.
-                        request.expects_continue = !response.http10;
-                    } else {
-                        // Unknown Expect value - return 417
-                        response.status = .expectation_failed;
-                        response.keepalive = false;
-                        try response.write();
-                        if (hasUnreadInput(connection, &parser)) try self.lingeringClose(connection, timer, &idle_read_buffer, &buffers);
-                        return;
-                    }
-                }
-
-                // llhttp ends a CONNECT at its head, Content-Length or not,
-                // so whatever follows is not a request.
-                if (!parser.shouldKeepAlive() or request.method == .connect) {
-                    response.keepalive = false;
-                }
-
-                // Check if we've reached the request count limit
-                if (self.config.timeout.request_count) |max_count| {
-                    if (request_count >= max_count) {
-                        response.keepalive = false;
-                    }
-                }
-
-                const found = self.router.findHandler(&request) catch |err| switch (err) {
-                    // The request's own doing, and the connection is fine.
-                    error.TooManyQueryParams => {
-                        response.status = .bad_request;
-                        response.keepalive = false;
-                        try response.write();
-                        if (hasUnreadInput(connection, &parser)) try self.lingeringClose(connection, timer, &idle_read_buffer, &buffers);
-                        return;
+                switch (try self.handleRequest(l, connection, timer, buffers.?, started_at, request_count)) {
+                    .keep_alive => {
+                        self.request_buffers.resetArena(buffers.?);
+                        connection.rewindReader();
                     },
-                    else => |e| return e,
-                };
-                var executor = Executor(App){
-                    .req = &request,
-                    .res = &response,
-                    .app = self.app,
-                    .action = if (found) |r| r.action else null,
-                    .middlewares = if (found) |r| r.middlewares else self.router.middlewares,
-                    .allow = if (found == null) try self.router.allowedMethods(&request) else null,
-                };
-                executor.attachCtx();
-                defer executor.detachCtx();
-                executor.run() catch |err| {
-                    const cause = switch (err) {
-                        error.ReadFailed => connection.getReadError() orelse error.Unexpected,
-                        error.WriteFailed => connection.getWriteError() orelse error.Unexpected,
-                        else => err,
-                    };
-                    executor.complete(cause);
-                    return cause;
-                };
-
-                // A body over `max_body_size` closes the connection even when
-                // the reader took all of it, the same as one the drain below
-                // gives up on.
-                if (request._body_err) |e| {
-                    if (e == error.BodyTooBig) response.keepalive = false;
+                    .close => return,
+                    .close_lingering => return self.lingeringClose(connection, timer, &buffers),
                 }
+            }
+        }
 
-                if (!parser.isBodyComplete()) {
-                    const max = self.config.request.max_body_size;
-                    const drainable = blk: {
-                        // The peer is holding the body until it hears 100
-                        // Continue, which was never sent. There is nothing
-                        // to drain, and a read would wait for it. A
-                        // peer that sent the body anyway is not waiting, and
-                        // its body is drained like any other.
-                        if (request.expects_continue and connection.reader.bufferedLen() == 0 and parser.state.body.len == 0) break :blk false;
-                        // What the wire carried, which is what there is left
-                        // to throw away -- and still readable after decoding
-                        // took the header off.
-                        const n = request.content_length orelse break :blk false;
-                        break :blk n <= max;
-                    };
-                    if (drainable) {
-                        // No decoding: this is throwing the body away to get
-                        // back to the connection, and `max` bounds what the
-                        // peer sent rather than what it would decode to. No
-                        // buffer either: the body is dropped where it lies.
-                        var body_reader = RequestBodyReader.init(&parser, connection.transport(), &.{});
-                        if (body_reader.interface.discardShort(max + 1)) |consumed| {
-                            if (consumed > max) response.keepalive = false;
-                        } else |_| {
-                            // A cancel is the request timing out, not a body
-                            // worth giving up on quietly.
-                            if (body_reader.err) |e| if (e == error.Canceled) {
-                                executor.complete(error.Canceled);
-                                return error.Canceled;
-                            };
-                            response.keepalive = false;
-                        }
-                    } else {
-                        response.keepalive = false;
-                    }
+        const RequestOutcome = enum { keep_alive, close, close_lingering };
+
+        /// Reads one request off the connection, runs its handler and writes
+        /// the response.
+        noinline fn handleRequest(
+            self: *Self,
+            l: *const ActiveListener,
+            connection: *Connection,
+            timer: *Timer,
+            buffers: *RequestBuffers,
+            started_at: std.Io.Timestamp,
+            request_count: usize,
+        ) !RequestOutcome {
+            var request: Request = .{
+                .arena = buffers.arena.allocator(),
+                .io = self.io,
+                .transport = connection.transport(),
+                .parser = undefined,
+                .config = self.config.request,
+                .remote_address = connection.stream.socket.address,
+                .listener = l,
+                .secure = build_options.use_tls and l.tls_auth != null,
+                .started_at = started_at,
+                ._timeout_context = timer,
+                ._set_timeout = setRequestTimeout,
+            };
+
+            var parser: RequestParser = undefined;
+            try parser.init(&request);
+            defer parser.deinit();
+            request.parser = &parser;
+
+            parseHeaders(connection.reader, &parser) catch |err| {
+                const status = switch (err) {
+                    error.EndOfStream => return .close,
+                    error.IncompleteRequest => {
+                        log.debug("Request head cut short by peer", .{});
+                        return .close;
+                    },
+                    error.ReadFailed => return connection.getReadError() orelse error.Unexpected,
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.HeadersTooLarge => blk: {
+                        log.debug("Request head did not fit in {d} bytes", .{self.config.request.buffer_size});
+                        break :blk if (parser.state.has_url) "431 Request Header Fields Too Large" else "414 URI Too Long";
+                    },
+                    error.TooManyHeaders => blk: {
+                        log.debug("Request had more than {d} headers", .{self.config.request.max_header_count});
+                        break :blk "431 Request Header Fields Too Large";
+                    },
+                    error.UnsupportedVersion => blk: {
+                        log.debug("Request had an unsupported HTTP version", .{});
+                        break :blk "505 HTTP Version Not Supported";
+                    },
+                    error.UnsupportedTransferEncoding => blk: {
+                        log.debug("Request had an unsupported transfer coding", .{});
+                        break :blk "501 Not Implemented";
+                    },
+                    error.InvalidMethod,
+                    error.InvalidUrl,
+                    error.InvalidHeaderToken,
+                    error.InvalidHeaderValue,
+                    error.InvalidVersion,
+                    error.InvalidStatus,
+                    error.InvalidChunkSize,
+                    error.UnexpectedContentLength,
+                    error.ClosedConnection,
+                    error.ChunkFramingTooLarge,
+                    error.InvalidHost,
+                    error.ParseFailed,
+                    => blk: {
+                        log.debug("Malformed request head: {}", .{err});
+                        break :blk "400 Bad Request";
+                    },
+                };
+                sendBareStatus(connection, status) catch
+                    return connection.getWriteError() orelse error.Unexpected;
+                return .close_lingering;
+            };
+
+            // This is per request, not per connection: a keepalive
+            // connection may carry a different forwarding chain on every
+            // request. Starting from the socket peer also makes an absent
+            // or invalid chain fail closed instead of retaining the last
+            // request's forwarded address.
+            request.remote_address = remoteAddress(
+                connection.stream.socket.address,
+                &request.headers,
+                self.config.trusted_proxy_hops,
+            );
+
+            log.debug("Received: {f} {s}", .{ request.method, request.url });
+
+            var response = try Response.init(&request, connection, self.config.request.max_header_count);
+            defer response.deinit();
+            response.head = request.method == .head;
+            response.http10 = request.version_major == 1 and request.version_minor == 0;
+            request.response = &response;
+
+            // Handle Expect header (100-continue)
+            if (request.headers.get("Expect")) |expect| {
+                if (std.ascii.eqlIgnoreCase(expect, "100-continue")) {
+                    // RFC 9110 10.1.1: ignored in an HTTP/1.0 request.
+                    request.expects_continue = !response.http10;
+                } else {
+                    // Unknown Expect value - return 417
+                    response.status = .expectation_failed;
+                    response.keepalive = false;
+                    try response.write();
+                    return if (hasUnreadInput(connection, &parser)) .close_lingering else .close;
                 }
+            }
 
-                if (self.busy.load(.acquire).draining) {
+            // llhttp ends a CONNECT at its head, Content-Length or not,
+            // so whatever follows is not a request.
+            if (!parser.shouldKeepAlive() or request.method == .connect) {
+                response.keepalive = false;
+            }
+
+            // Check if we've reached the request count limit
+            if (self.config.timeout.request_count) |max_count| {
+                if (request_count >= max_count) {
                     response.keepalive = false;
                 }
-
-                response.write() catch |err| {
-                    executor.complete(err);
-                    return err;
-                };
-                executor.complete(null);
-
-                if (!response.keepalive) {
-                    // Input after a 101 belongs to the upgraded protocol.
-                    if (response.status != .switching_protocols and hasUnreadInput(connection, &parser)) {
-                        try self.lingeringClose(connection, timer, &idle_read_buffer, &buffers);
-                    }
-                    break;
-                }
-
-                parser.reset();
-                request.reset();
-                self.request_buffers.resetArena(buffers.?);
-                connection.rewindReader();
             }
+
+            const found = self.router.findHandler(&request) catch |err| switch (err) {
+                // The request's own doing, and the connection is fine.
+                error.TooManyQueryParams => {
+                    response.status = .bad_request;
+                    response.keepalive = false;
+                    try response.write();
+                    return if (hasUnreadInput(connection, &parser)) .close_lingering else .close;
+                },
+                else => |e| return e,
+            };
+            var executor = Executor(App){
+                .req = &request,
+                .res = &response,
+                .app = self.app,
+                .action = if (found) |r| r.action else null,
+                .middlewares = if (found) |r| r.middlewares else self.router.middlewares,
+                .allow = if (found == null) try self.router.allowedMethods(&request) else null,
+            };
+            executor.attachCtx();
+            defer executor.detachCtx();
+            executor.run() catch |err| {
+                const cause = switch (err) {
+                    error.ReadFailed => connection.getReadError() orelse error.Unexpected,
+                    error.WriteFailed => connection.getWriteError() orelse error.Unexpected,
+                    else => err,
+                };
+                executor.complete(cause);
+                return cause;
+            };
+
+            // A body over `max_body_size` closes the connection even when
+            // the reader took all of it, the same as one the drain below
+            // gives up on.
+            if (request._body_err) |e| {
+                if (e == error.BodyTooBig) response.keepalive = false;
+            }
+
+            if (!parser.isBodyComplete()) {
+                const max = self.config.request.max_body_size;
+                const drainable = blk: {
+                    // The peer is holding the body until it hears 100
+                    // Continue, which was never sent. There is nothing
+                    // to drain, and a read would wait for it. A
+                    // peer that sent the body anyway is not waiting, and
+                    // its body is drained like any other.
+                    if (request.expects_continue and connection.reader.bufferedLen() == 0 and parser.state.body.len == 0) break :blk false;
+                    // What the wire carried, which is what there is left
+                    // to throw away -- and still readable after decoding
+                    // took the header off.
+                    const n = request.content_length orelse break :blk false;
+                    break :blk n <= max;
+                };
+                if (drainable) {
+                    // No decoding: this is throwing the body away to get
+                    // back to the connection, and `max` bounds what the
+                    // peer sent rather than what it would decode to. No
+                    // buffer either: the body is dropped where it lies.
+                    var body_reader = RequestBodyReader.init(&parser, connection.transport(), &.{});
+                    if (body_reader.interface.discardShort(max + 1)) |consumed| {
+                        if (consumed > max) response.keepalive = false;
+                    } else |_| {
+                        // A cancel is the request timing out, not a body
+                        // worth giving up on quietly.
+                        if (body_reader.err) |e| if (e == error.Canceled) {
+                            executor.complete(error.Canceled);
+                            return error.Canceled;
+                        };
+                        response.keepalive = false;
+                    }
+                } else {
+                    response.keepalive = false;
+                }
+            }
+
+            if (self.busy.load(.acquire).draining) {
+                response.keepalive = false;
+            }
+
+            response.write() catch |err| {
+                executor.complete(err);
+                return err;
+            };
+            executor.complete(null);
+
+            if (!response.keepalive) {
+                // Input after a 101 belongs to the upgraded protocol.
+                if (response.status != .switching_protocols and hasUnreadInput(connection, &parser)) {
+                    return .close_lingering;
+                }
+                return .close;
+            }
+            return .keep_alive;
         }
     };
 }

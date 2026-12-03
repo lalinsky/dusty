@@ -152,35 +152,6 @@ pub const Request = struct {
     response: ?*Response = null,
     expects_continue: bool = false,
 
-    pub fn reset(self: *Request) void {
-        const arena = self.arena;
-        const io = self.io;
-        const parser = self.parser;
-        const transport = self.transport;
-        const cfg = self.config;
-        const res = self.response;
-        const timeout_context = self._timeout_context;
-        const set_timeout = self._set_timeout;
-        // Belongs to the connection, not the request, so it outlives the
-        // reset the way the reader and the parser do.
-        const addr = self.remote_address;
-        const listener = self.listener;
-        const secure = self.secure;
-        self.* = .{
-            .arena = arena,
-            .io = io,
-            .parser = parser,
-            .transport = transport,
-            .config = cfg,
-            .response = res,
-            .remote_address = addr,
-            .listener = listener,
-            .secure = secure,
-            ._timeout_context = timeout_context,
-            ._set_timeout = set_timeout,
-        };
-    }
-
     /// The `RequestContext` of this request, as middleware sees it through
     /// `executor.ctx`. Valid until the response has been written.
     pub fn ctx(self: *const Request, comptime App: type) *RequestContext(App) {
