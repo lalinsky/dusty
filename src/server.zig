@@ -88,11 +88,6 @@ fn remoteAddress(peer: std.Io.net.IpAddress, headers: *const Headers, trusted_pr
     return forwardedRemoteAddress(headers, trusted_proxy_hops) orelse peer;
 }
 
-/// Borrowed view of the client-certificate settings, handed to each accepted
-/// connection. The trust store is owned by the Server and outlives every
-/// connection.
-const ClientAuthRef = tls.ClientAuth;
-
 /// Primed into each pooled request arena, so an ordinary request is served
 /// without growing it. A request that needs more grows it, and keeps up to
 /// `request.arena_retain_limit` of it.
@@ -196,10 +191,7 @@ pub const Connection = struct {
         allocator: std.mem.Allocator,
         io: std.Io,
         stream: std.Io.net.Stream,
-        auth: *tls.CertKeyPair,
-        client_auth: ?ClientAuthRef,
-        alpn_protocols: []const []const u8,
-        min_version: tls.Version,
+        listener_tls: *ListenerTls,
     ) !void {
         try self.init(allocator, io, stream, tls.input_buffer_len + tls.output_buffer_len);
 
@@ -210,15 +202,11 @@ pub const Connection = struct {
         self.tcp_reader = stream.reader(io, tcp_read_buffer);
         self.tcp_writer = stream.writer(io, tcp_write_buffer);
         self.tls_rng = .{ .io = io };
-        self.tls_conn = try tls.server(&self.tcp_reader.interface, &self.tcp_writer.interface, .{
-            .allocator = allocator,
-            .io = io,
-            .auth = auth,
-            .client_auth = client_auth,
-            .rng = self.tls_rng.interface(),
-            .alpn_protocols = alpn_protocols,
-            .min_version = min_version,
-        });
+        self.tls_conn = try tls.server(
+            &self.tcp_reader.interface,
+            &self.tcp_writer.interface,
+            listener_tls.serverOptions(allocator, io, self.tls_rng.interface()),
+        );
         self.tls_reader = self.tls_conn.?.reader(&.{});
         self.tls_writer = if (tls_in_place) self.tls_conn.?.writerInPlace() else self.tls_conn.?.writer(&.{});
         self.reader = &self.tls_reader.interface;
@@ -406,6 +394,61 @@ const linger_timeout: std.Io.Duration = .fromSeconds(1);
 pub const Address = @import("config.zig").Address;
 pub const Listener = @import("config.zig").Listener;
 
+/// A listener's TLS material, loaded once and shared by every connection
+/// accepted on it.
+const ListenerTls = struct {
+    config: *const ServerConfig.Tls,
+    auth: tls.CertKeyPair,
+    client_ca: ?tls.Trust = null,
+
+    fn load(config: *const ServerConfig.Tls, allocator: std.mem.Allocator, io: std.Io) !ListenerTls {
+        if (!build_options.use_tls) {
+            log.err("tls is set but the library was built without TLS", .{});
+            return error.TlsNotConfigured;
+        }
+        if (config.client_auth) |client_auth| {
+            if (client_auth.ca == .none) {
+                log.err("tls.client_auth.ca is .none, so no client certificate could ever verify", .{});
+                return error.NoCertificateAuthority;
+            }
+        }
+
+        var t: ListenerTls = .{
+            .config = config,
+            .auth = config.certificate.load(allocator, io) catch |err| {
+                log.err("Failed to load TLS certificate/key: {}", .{err});
+                return err;
+            },
+        };
+        errdefer t.auth.deinit(allocator);
+
+        if (config.client_auth) |client_auth| {
+            t.client_ca = client_auth.ca.load(allocator, io) catch |err| {
+                log.err("Failed to load client certificate authorities: {}", .{err});
+                return err;
+            };
+        }
+        return t;
+    }
+
+    fn deinit(t: *ListenerTls, allocator: std.mem.Allocator) void {
+        t.auth.deinit(allocator);
+        if (t.client_ca) |*ca| ca.deinit(allocator);
+    }
+
+    fn serverOptions(t: *ListenerTls, allocator: std.mem.Allocator, io: std.Io, rng: std.Random) tls.ServerOptions {
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .auth = &t.auth,
+            .client_auth = if (t.client_ca) |*ca| .{ .trust = ca, .mode = t.config.client_auth.?.mode } else null,
+            .alpn_protocols = t.config.alpn_protocols,
+            .min_version = t.config.min_version,
+            .rng = rng,
+        };
+    }
+};
+
 /// A listener while `run` serves it: the socket, and the TLS
 /// material every connection accepted on it shares.
 pub const ActiveListener = struct {
@@ -415,26 +458,11 @@ pub const ActiveListener = struct {
     /// here.
     address: Address,
     server: std.Io.net.Server,
-    tls_auth: ?tls.CertKeyPair = null,
-    tls_client_ca: ?tls.Trust = null,
-    client_auth_mode: ServerConfig.Tls.ClientAuth.Mode = .require,
-
-    fn freeTls(l: *ActiveListener, allocator: std.mem.Allocator) void {
-        if (build_options.use_tls) {
-            if (l.tls_auth) |*auth| {
-                auth.deinit(allocator);
-                l.tls_auth = null;
-            }
-            if (l.tls_client_ca) |*trust| {
-                trust.deinit(allocator);
-                l.tls_client_ca = null;
-            }
-        }
-    }
+    tls: ?ListenerTls = null,
 
     fn close(l: *ActiveListener, io: std.Io, allocator: std.mem.Allocator) void {
         l.server.deinit(io);
-        l.freeTls(allocator);
+        if (l.tls) |*t| t.deinit(allocator);
     }
 };
 
@@ -653,33 +681,8 @@ pub fn Server(comptime App: type) type {
         /// Loads the listener's TLS material and binds its socket.
         fn open(self: *Self, cfg: *const Listener, kernel_backlog: u31) !ActiveListener {
             var l: ActiveListener = .{ .config = cfg, .address = cfg.address, .server = undefined };
-            errdefer l.freeTls(self.allocator);
-
-            if (cfg.tls) |tls_cfg| {
-                if (!build_options.use_tls) {
-                    log.err("tls is set but the library was built without TLS", .{});
-                    return error.TlsNotConfigured;
-                }
-                if (tls_cfg.client_auth) |client_auth| {
-                    if (client_auth.ca == .none) {
-                        log.err("tls.client_auth.ca is .none, so no client certificate could ever verify", .{});
-                        return error.NoCertificateAuthority;
-                    }
-                    l.client_auth_mode = client_auth.mode;
-                }
-
-                l.tls_auth = tls_cfg.certificate.load(self.allocator, self.io) catch |err| {
-                    log.err("Failed to load TLS certificate/key: {}", .{err});
-                    return err;
-                };
-
-                if (tls_cfg.client_auth) |client_auth| {
-                    l.tls_client_ca = client_auth.ca.load(self.allocator, self.io) catch |err| {
-                        log.err("Failed to load client certificate authorities: {}", .{err});
-                        return err;
-                    };
-                }
-            }
+            if (cfg.tls) |*tls_cfg| l.tls = try ListenerTls.load(tls_cfg, self.allocator, self.io);
+            errdefer if (l.tls) |*t| t.deinit(self.allocator);
 
             l.server = switch (cfg.address) {
                 .ip => |ip| try ip.listen(self.io, .{
@@ -931,8 +934,6 @@ pub fn Server(comptime App: type) type {
                 error.EndOfStream => return .peer_gone,
                 error.ReadFailed => {
                     const e = connection.getReadError() orelse error.Unexpected;
-                    // Nothing is in flight between requests, so a peer that
-                    // went away here has cost us nothing.
                     if (Connection.isPeerGone(e)) return .peer_gone;
                     return e;
                 },
@@ -1027,7 +1028,7 @@ pub fn Server(comptime App: type) type {
         ///
         /// Throwing input away needs no request buffers, so the set is given
         /// back first.
-        fn lingeringClose(self: *Self, connection: *Connection, timer: *Timer) !void {
+        noinline fn lingeringClose(self: *Self, connection: *Connection, timer: *Timer) !void {
             self.releaseBuffers(connection);
             var discard_buffer: [idle_read_buffer_len]u8 = undefined;
             connection.replaceReadBuffer(&discard_buffer);
@@ -1041,7 +1042,6 @@ pub fn Server(comptime App: type) type {
         /// TLS layer above it can read no more.
         fn linger(self: *Self, connection: *Connection, reader: *std.Io.Reader, timer: *Timer) !void {
             connection.stream.shutdown(self.io, .send) catch |err| switch (err) {
-                // Already gone: nothing left to throw away.
                 error.SocketUnconnected, error.ConnectionResetByPeer, error.ConnectionAborted => return,
                 else => |e| return e,
             };
@@ -1050,8 +1050,6 @@ pub fn Server(comptime App: type) type {
             defer timer.clear(self.io);
             _ = reader.discardShort(linger_limit) catch {
                 const cause = connection.getReadError() orelse error.Unexpected;
-                // The peer hanging up is the end this waits for. The
-                // deadline arrives as a cancel, and stays one.
                 if (Connection.isPeerGone(cause)) return;
                 return cause;
             };
@@ -1069,74 +1067,44 @@ pub fn Server(comptime App: type) type {
             var timer: Timer = .init(watch);
             defer timer.clear(self.io);
 
-            // When the listener is TLS, upgrade the accepted stream and run
-            // the request loop over the cleartext reader/writer. Otherwise
-            // run it directly over the raw stream.
-            if (build_options.use_tls) {
-                if (l.tls_auth) |*auth| {
-                    // The handshake is the one part of a connection's life
-                    // the request loop's timeout cannot cover, since that
-                    // loop does not exist yet. A peer that opens a socket
-                    // and then stalls mid-handshake would otherwise hold a
-                    // task and the connection's whole buffer reservation
-                    // for as long as it likes -- cheaper for it than a
-                    // slow request, which is bounded.
-                    {
-                        defer timer.clear(self.io);
-                        self.armTimer(&timer, self.config.timeout.request);
-
-                        const client_auth: ?ClientAuthRef = if (l.tls_client_ca) |*trust| .{
-                            .trust = trust,
-                            .mode = l.client_auth_mode,
-                        } else null;
-
-                        const tls_config = l.config.tls.?;
-                        connection.initTls(self.allocator, self.io, stream, auth, client_auth, tls_config.alpn_protocols, tls_config.min_version) catch |err| {
-                            // tls.zig only saw the ciphertext reader or
-                            // writer fail generically, so the cause is a
-                            // layer down -- and when the handshake ran out
-                            // of time, that cause is the cancel.
-                            const cause = switch (err) {
-                                error.ReadFailed => connection.getReadError() orelse err,
-                                error.WriteFailed => connection.getWriteError() orelse err,
-                                else => err,
-                            };
-                            if (cause == error.Canceled) {
-                                log.debug("TLS handshake canceled", .{});
-                                return error.Canceled;
-                            }
-                            if (Connection.isPeerGone(cause)) {
-                                log.debug("TLS handshake abandoned by peer: {}", .{cause});
-                            } else if (cause == error.OutOfMemory) {
-                                log.err("TLS handshake failed: {}", .{cause});
-                            } else {
-                                // Anyone who can reach the port can fail a
-                                // handshake at will (a scanner, a client that
-                                // rejects the certificate or sends none), so
-                                // this is not the server's error and must not
-                                // flood the error log (nginx logs these at
-                                // info too).
-                                log.info("TLS handshake failed: {}", .{cause});
-                            }
-                            // The handshake ended with an alert to the
-                            // client, which in TLS 1.3 may already have
-                            // sent its request. Closing with that unread
-                            // would reset the connection, and a reset can
-                            // throw the alert away before the client reads
-                            // it, as Windows does.
-                            if (cause != error.OutOfMemory and !Connection.isPeerGone(cause)) {
-                                try self.linger(&connection, &connection.tcp_reader.interface, &timer);
-                            }
-                            return;
-                        };
-                    }
-
-                    return self.serveRequests(l, &connection, &timer);
-                }
+            if (l.tls) |*t| {
+                if (!try self.handshake(&connection, stream, t, &timer)) return;
+            } else {
+                try connection.initPlain(self.allocator, self.io, stream);
             }
-
-            try connection.initPlain(self.allocator, self.io, stream);
             return self.serveRequests(l, &connection, &timer);
+        }
+
+        /// Runs the handshake under the request deadline, which the request
+        /// loop can't cover yet. False when it failed and the connection is
+        /// done.
+        fn handshake(self: *Self, connection: *Connection, stream: std.Io.net.Stream, t: *ListenerTls, timer: *Timer) !bool {
+            self.armTimer(timer, self.config.timeout.request);
+            connection.initTls(self.allocator, self.io, stream, t) catch |err| {
+                const cause = switch (err) {
+                    error.ReadFailed => connection.getReadError() orelse err,
+                    error.WriteFailed => connection.getWriteError() orelse err,
+                    else => err,
+                };
+                if (cause == error.Canceled) {
+                    log.debug("TLS handshake canceled", .{});
+                    return error.Canceled;
+                }
+                if (Connection.isPeerGone(cause)) {
+                    log.debug("TLS handshake abandoned by peer: {}", .{cause});
+                    return false;
+                }
+                if (cause == error.OutOfMemory) {
+                    log.err("TLS handshake failed: {}", .{cause});
+                    return false;
+                }
+                log.info("TLS handshake failed: {}", .{cause});
+                // The client may have sent its request already; closing with
+                // it unread can lose the alert to a reset.
+                try self.linger(connection, &connection.tcp_reader.interface, timer);
+                return false;
+            };
+            return true;
         }
 
         /// Whether the peer sent, or may still send, input that was not
@@ -1230,7 +1198,7 @@ pub fn Server(comptime App: type) type {
                 .config = self.config.request,
                 .remote_address = connection.stream.socket.address,
                 .listener = l,
-                .secure = build_options.use_tls and l.tls_auth != null,
+                .secure = l.tls != null,
                 .started_at = started_at,
                 ._timeout_context = timer,
                 ._set_timeout = setRequestTimeout,
