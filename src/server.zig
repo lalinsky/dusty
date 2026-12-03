@@ -499,8 +499,8 @@ pub fn Server(comptime App: type) type {
         /// in before `listening` is set, and empty again once `run` has
         /// returned.
         listeners: []const ActiveListener = &.{},
-        /// Set by `run` once every listener is bound. Not set if `run` fails
-        /// before that.
+        /// Set by `run` once every listener is accepting connections. Not set
+        /// if `run` fails before that.
         listening: std.Io.Event,
         _middleware_registry: std.SinglyLinkedList,
         request_buffers: RequestBuffersPool,
@@ -640,10 +640,6 @@ pub fn Server(comptime App: type) type {
             self.listeners = listeners;
             defer self.listeners = &.{};
 
-            self.listening.set(self.io);
-
-            for (listeners) |*l| log.info("Listening on {f}", .{l.address});
-
             // Set by the first accept loop that exits
             var stopped: std.Io.Event = .unset;
 
@@ -663,6 +659,9 @@ pub fn Server(comptime App: type) type {
                     return err;
                 };
             }
+
+            self.listening.set(self.io);
+            for (listeners) |*l| log.info("Listening on {f}", .{l.address});
 
             try stopped.wait(self.io);
 
@@ -927,7 +926,7 @@ pub fn Server(comptime App: type) type {
         /// A connection without request buffers reads into a small buffer on
         /// this frame, and takes a set once a request arrives. Kept off the
         /// request path so the two don't add up on the stack.
-        noinline fn waitForRequest(self: *Self, connection: *Connection) !RequestWait {
+        noinline fn waitForRequest(self: *Self, connection: *Connection, timer: *Timer, keepalive: bool) !RequestWait {
             var idle_read_buffer: [idle_read_buffer_len]u8 = undefined;
             if (connection.request_buffers == null) connection.replaceReadBuffer(&idle_read_buffer);
             defer if (connection.request_buffers == null) connection.replaceReadBuffer(&.{});
@@ -949,6 +948,9 @@ pub fn Server(comptime App: type) type {
                 return .refused;
             }
 
+            // Before anything else, so the keepalive deadline can't cut short
+            // a request that arrived in time.
+            if (keepalive) self.armTimer(timer, self.config.timeout.request);
             try self.acquireBuffers(connection);
             return .arrived;
         }
@@ -1143,7 +1145,7 @@ pub fn Server(comptime App: type) type {
 
             // The first request is waited for under the request deadline.
             self.armTimer(timer, self.config.timeout.request);
-            switch (try self.waitForRequest(connection)) {
+            switch (try self.waitForRequest(connection, timer, false)) {
                 .arrived => {},
                 .peer_gone => return,
                 .refused => return self.lingeringClose(connection, timer),
@@ -1173,13 +1175,14 @@ pub fn Server(comptime App: type) type {
                         self.releaseBuffers(connection);
                     }
                     self.armTimer(timer, self.config.timeout.keepalive);
-                    switch (try self.waitForRequest(connection)) {
+                    switch (try self.waitForRequest(connection, timer, true)) {
                         .arrived => {},
                         .peer_gone => return,
                         .refused => return self.lingeringClose(connection, timer),
                     }
+                } else {
+                    self.armTimer(timer, self.config.timeout.request);
                 }
-                self.armTimer(timer, self.config.timeout.request);
             }
         }
 
