@@ -89,9 +89,10 @@ fn remoteAddress(peer: std.Io.net.IpAddress, headers: *const Headers, trusted_pr
 }
 
 /// Primed into each pooled request arena, so an ordinary request is served
-/// without growing it. A request that needs more grows it, and keeps up to
-/// `request.arena_retain_limit` of it.
-const request_arena_reserve = 8 * 1024;
+/// without growing it. The arena makes its node about 1.5 times this, which
+/// stays within a 16K slab class of `std.heap.SmpAllocator`. A request that
+/// needs more grows it, and keeps up to `request.arena_retain_limit` of it.
+const request_arena_reserve = 10 * 1024;
 
 /// Requests further apart than this release the connection's request buffers
 /// between them.
@@ -101,6 +102,10 @@ const release_buffers_after_idle_ns = 500 * std.time.ns_per_ms;
 /// into before it takes a set. An ordinary head fits, so it moves across in
 /// one copy.
 const idle_read_buffer_len = 1024;
+
+/// Leaves the pooled read buffer, which also holds the pool's header, room
+/// for what the idle read buffer took.
+const min_request_buffer_size = 2 * idle_read_buffer_len;
 
 /// An injected TLS module may have no in-place writer; its writer then goes
 /// through the request write buffer.
@@ -596,8 +601,8 @@ pub fn Server(comptime App: type) type {
                     return error.NoConnectionsAllowed;
                 }
             }
-            if (self.config.request.buffer_size < idle_read_buffer_len) {
-                log.err("config.request.buffer_size is below the minimum of {d}", .{idle_read_buffer_len});
+            if (self.config.request.buffer_size < min_request_buffer_size) {
+                log.err("config.request.buffer_size is below the minimum of {d}", .{min_request_buffer_size});
                 return error.RequestBufferTooSmall;
             }
             if (self.config.response.write_buffer_size == 0) {

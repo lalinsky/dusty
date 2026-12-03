@@ -38,11 +38,13 @@ pub const RequestBuffersPool = struct {
         _: void align(std.atomic.cache_line) = {},
     };
 
+    /// The header comes out of `read_buffer_len`, so a set's allocation is
+    /// exactly `read_buffer_len + write_buffer_len`.
     pub fn init(allocator: std.mem.Allocator, io: std.Io, read_buffer_len: usize, write_buffer_len: usize, arena_reserve: usize, arena_retain_limit: usize) RequestBuffersPool {
         return .{
             .allocator = allocator,
             .io = io,
-            .read_buffer_len = read_buffer_len,
+            .read_buffer_len = read_buffer_len -| @sizeOf(RequestBuffers),
             .write_buffer_len = write_buffer_len,
             .arena_reserve = arena_reserve,
             .arena_retain_limit = @max(arena_retain_limit, arena_reserve),
@@ -118,13 +120,13 @@ pub const RequestBuffersPool = struct {
 };
 
 test "RequestBuffersPool: a set given back is the next one taken with the same key" {
-    var pool: RequestBuffersPool = .init(std.testing.allocator, std.testing.io, 128, 64, 256, 1024);
+    var pool: RequestBuffersPool = .init(std.testing.allocator, std.testing.io, 512, 64, 256, 1024);
     defer pool.deinit();
 
     const a = try pool.acquire(1);
     const b = try pool.acquire(1);
     try std.testing.expect(a != b);
-    try std.testing.expectEqual(128, a.read_buffer.len);
+    try std.testing.expectEqual(512 - @sizeOf(RequestBuffers), a.read_buffer.len);
     try std.testing.expectEqual(64, a.write_buffer.len);
 
     pool.release(a);

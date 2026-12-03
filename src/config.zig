@@ -181,13 +181,6 @@ pub const ServerConfig = struct {
     /// How many connections may be open at once. At the cap the server stops
     /// accepting; what arrives meanwhile waits in the kernel's accept queue,
     /// `Listener.kernel_backlog` deep. Null lifts the cap.
-    ///
-    /// An open connection costs about 2K, 33K more under TLS, and
-    /// `request.buffer_size + response.write_buffer_size + 9K` more once
-    /// its first request arrives, or only while a request is being served
-    /// with `request.keep_buffers_between_requests` off. A request with a body
-    /// with a `Content-Encoding` takes 70K more while `request.decompress`
-    /// is on.
     max_connections: ?u32 = 10_000,
     /// TLS is per listener: see `Listener.tls`.
     pub const Tls = struct {
@@ -281,8 +274,9 @@ pub const ServerConfig = struct {
         /// `body_read_reserve`, and that is also the limit on it -- the
         /// parsed header names and values are slices into this buffer rather
         /// than copies, so the head is held whole and cannot be read in
-        /// pieces. A head that does not fit is answered with 431. At least
-        /// 1024.
+        /// pieces. A head that does not fit is answered with 431. The
+        /// server keeps about 100 bytes of it for its own bookkeeping. At
+        /// least 2048.
         buffer_size: usize = 16384,
         /// How much of `buffer_size` is kept free past the head, for the
         /// body reader that inherits the rest of the buffer.
@@ -290,9 +284,9 @@ pub const ServerConfig = struct {
         /// Whether a keep-alive connection keeps the buffer its requests
         /// are read into, and their arena, while it waits for the next one.
         /// Off, it gives them back between requests and takes a set again
-        /// when the next one arrives: an idle connection then holds only
-        /// its own 2K, but every request on a busy one pays for the trip,
-        /// which costs throughput on a server with many cores.
+        /// when the next one arrives: an idle connection then holds none,
+        /// but every request on a busy one pays for the trip, which costs
+        /// throughput on a server with many cores.
         keep_buffers_between_requests: bool = true,
         /// Maximum number of headers allowed in a request, and the most a
         /// response can carry. Each one counts for 33 bytes of the arena,
