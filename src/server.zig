@@ -468,10 +468,12 @@ pub fn Server(comptime App: type) type {
         /// has nothing to lose to the cancel that follows the drain.
         busy: std.atomic.Value(Busy),
         /// The listeners being served, in `config.listeners` order. Filled
-        /// in before `ready` is set, and empty again once `run` has
+        /// in before `listening` is set, and empty again once `run` has
         /// returned.
         listeners: []const ActiveListener = &.{},
-        ready: std.Io.Event,
+        /// Set by `run` once every listener is bound and accepting
+        /// connections. Not set if `run` fails before that.
+        listening: std.Io.Event,
         _middleware_registry: std.SinglyLinkedList,
         request_buffers: RequestBuffersPool,
 
@@ -500,7 +502,7 @@ pub fn Server(comptime App: type) type {
                 .config = config,
                 .active_connections = std.atomic.Value(u32).init(0),
                 .busy = .init(.{}),
-                .ready = .unset,
+                .listening = .unset,
                 ._middleware_registry = .{},
                 .request_buffers = .init(allocator, io, config.request.buffer_size, config.response.write_buffer_size, request_arena_reserve, config.request.arena_retain_limit),
             };
@@ -606,7 +608,7 @@ pub fn Server(comptime App: type) type {
             self.listeners = listeners;
             defer self.listeners = &.{};
 
-            self.ready.set(self.io);
+            self.listening.set(self.io);
 
             for (listeners) |*l| log.info("Listening on {f}", .{l.address});
 

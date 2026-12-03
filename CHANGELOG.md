@@ -17,6 +17,7 @@ All notable changes to this project will be documented in this file.
 - `res.stream` no longer flushes the headers right away. The response is sent when the buffer fills, on `flush`, or at `end`.
 - TLS uses ztls v0.3.0, with AWS-LC 5.15.0.
 - `Server.address` and `Server.addresses` are replaced by `Server.listeners`, the listeners being served, each with its bound `address` and its `config`. `req.listener` points to one of them instead of the `ServerConfig.listeners` entry, which is now `req.listener.config`.
+- `Server.ready` is renamed to `Server.listening`.
 - llhttp is updated to 9.5.0. `Connection: close` followed by whitespace and another token now closes the connection, and the client accepts `Transfer-Encoding: chunked` followed by a tab.
 
 ### Fixed
