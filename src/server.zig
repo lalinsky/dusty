@@ -88,11 +88,6 @@ fn remoteAddress(peer: std.Io.net.IpAddress, headers: *const Headers, trusted_pr
     return forwardedRemoteAddress(headers, trusted_proxy_hops) orelse peer;
 }
 
-/// Borrowed view of the client-certificate settings, handed to each accepted
-/// connection. The trust store is owned by the Server and outlives every
-/// connection.
-const ClientAuthRef = tls.ClientAuth;
-
 /// Primed into each pooled request arena, so an ordinary request is served
 /// without growing it. A request that needs more grows it, and keeps up to
 /// `request.arena_retain_limit` of it.
@@ -102,12 +97,9 @@ const request_arena_reserve = 8 * 1024;
 /// between them.
 const release_buffers_after_idle_ns = 500 * std.time.ns_per_ms;
 
-/// What a connection reads into while it waits for a request without a set
-/// of request buffers -- its first, or any with
-/// `request.keep_buffers_between_requests` off -- in place of the pooled
-/// read buffer it takes once one arrives. An ordinary
-/// head fits, so it moves across in one copy; a longer one is read the rest
-/// of the way into the pooled buffer.
+/// What a connection without request buffers reads the start of a request
+/// into before it takes a set. An ordinary head fits, so it moves across in
+/// one copy.
 const idle_read_buffer_len = 1024;
 
 /// An injected TLS module may have no in-place writer; its writer then goes
@@ -115,10 +107,7 @@ const idle_read_buffer_len = 1024;
 const tls_in_place = build_options.use_tls and tls.has_writer_in_place;
 
 /// Owns the reader/writer (and, for TLS, the whole TLS + underlying TCP
-/// layer) and their buffers for one accepted connection. The buffer a
-/// request is read into and its arena are not the connection's: they come
-/// from the server's pool once its first request arrives, and go back when
-/// it closes.
+/// layer) and their buffers for one accepted connection.
 ///
 /// Initialized in place: `tls_conn` stores pointers into
 /// `tcp_reader`/`tcp_writer`, and `tls_reader`/`tls_writer` store a pointer
@@ -130,7 +119,13 @@ pub const Connection = struct {
     allocator: std.mem.Allocator,
 
     /// The TLS record buffers, under TLS; empty otherwise.
-    buffers: []u8,
+    tls_buffers: []u8,
+    /// Taken from the server's pool when a request arrives, and given back
+    /// when the connection goes idle or closes.
+    request_buffers: ?*RequestBuffers = null,
+    /// Whether the connection is counted in the server's `busy`. It is from
+    /// accept, so a handshake in progress is waited for like a request.
+    busy: bool = true,
     /// Where request heads are read, set with `useReadBuffer`. The parsed
     /// headers are slices into it, and what a head does not use is what the
     /// body reader reads into, so the reader's view of it shrinks as a
@@ -172,10 +167,10 @@ pub const Connection = struct {
             .io = io,
             .stream = stream,
             .allocator = allocator,
-            .buffers = &.{},
+            .tls_buffers = &.{},
             .read_buffer = &.{},
         };
-        self.buffers = try allocator.alloc(u8, tls_buffers_len);
+        self.tls_buffers = try allocator.alloc(u8, tls_buffers_len);
     }
 
     pub fn initPlain(
@@ -196,29 +191,22 @@ pub const Connection = struct {
         allocator: std.mem.Allocator,
         io: std.Io,
         stream: std.Io.net.Stream,
-        auth: *tls.CertKeyPair,
-        client_auth: ?ClientAuthRef,
-        alpn_protocols: []const []const u8,
-        min_version: tls.Version,
+        listener_tls: *ListenerTls,
     ) !void {
         try self.init(allocator, io, stream, tls.input_buffer_len + tls.output_buffer_len);
 
         // The tls.Connection points into these for the whole connection.
-        const tcp_read_buffer = self.buffers[0..tls.input_buffer_len];
-        const tcp_write_buffer = self.buffers[tls.input_buffer_len..][0..tls.output_buffer_len];
+        const tcp_read_buffer = self.tls_buffers[0..tls.input_buffer_len];
+        const tcp_write_buffer = self.tls_buffers[tls.input_buffer_len..][0..tls.output_buffer_len];
 
         self.tcp_reader = stream.reader(io, tcp_read_buffer);
         self.tcp_writer = stream.writer(io, tcp_write_buffer);
         self.tls_rng = .{ .io = io };
-        self.tls_conn = try tls.server(&self.tcp_reader.interface, &self.tcp_writer.interface, .{
-            .allocator = allocator,
-            .io = io,
-            .auth = auth,
-            .client_auth = client_auth,
-            .rng = self.tls_rng.interface(),
-            .alpn_protocols = alpn_protocols,
-            .min_version = min_version,
-        });
+        self.tls_conn = try tls.server(
+            &self.tcp_reader.interface,
+            &self.tcp_writer.interface,
+            listener_tls.serverOptions(allocator, io, self.tls_rng.interface()),
+        );
         self.tls_reader = self.tls_conn.?.reader(&.{});
         self.tls_writer = if (tls_in_place) self.tls_conn.?.writerInPlace() else self.tls_conn.?.writer(&.{});
         self.reader = &self.tls_reader.interface;
@@ -292,7 +280,7 @@ pub const Connection = struct {
             .io = std.testing.io,
             .stream = undefined,
             .allocator = undefined,
-            .buffers = &.{},
+            .tls_buffers = &.{},
             .read_buffer = &.{},
             .reader = undefined,
             .writer = w,
@@ -307,7 +295,7 @@ pub const Connection = struct {
             if (self.tls_conn) |*c| tls.deinitConnection(c);
             self.tls_conn = null;
         }
-        self.allocator.free(self.buffers);
+        self.allocator.free(self.tls_buffers);
     }
 
     /// The protocol the client and server agreed on through ALPN, or null
@@ -406,6 +394,78 @@ const linger_timeout: std.Io.Duration = .fromSeconds(1);
 pub const Address = @import("config.zig").Address;
 pub const Listener = @import("config.zig").Listener;
 
+/// A listener's TLS material, loaded once and shared by every connection
+/// accepted on it.
+const ListenerTls = struct {
+    config: *const ServerConfig.Tls,
+    auth: tls.CertKeyPair,
+    client_ca: ?tls.Trust = null,
+
+    fn load(config: *const ServerConfig.Tls, allocator: std.mem.Allocator, io: std.Io) !ListenerTls {
+        if (!build_options.use_tls) {
+            log.err("tls is set but the library was built without TLS", .{});
+            return error.TlsNotConfigured;
+        }
+        if (config.client_auth) |client_auth| {
+            if (client_auth.ca == .none) {
+                log.err("tls.client_auth.ca is .none, so no client certificate could ever verify", .{});
+                return error.NoCertificateAuthority;
+            }
+        }
+
+        var t: ListenerTls = .{
+            .config = config,
+            .auth = config.certificate.load(allocator, io) catch |err| {
+                log.err("Failed to load TLS certificate/key: {}", .{err});
+                return err;
+            },
+        };
+        errdefer t.auth.deinit(allocator);
+
+        if (config.client_auth) |client_auth| {
+            t.client_ca = client_auth.ca.load(allocator, io) catch |err| {
+                log.err("Failed to load client certificate authorities: {}", .{err});
+                return err;
+            };
+        }
+        return t;
+    }
+
+    fn deinit(t: *ListenerTls, allocator: std.mem.Allocator) void {
+        t.auth.deinit(allocator);
+        if (t.client_ca) |*ca| ca.deinit(allocator);
+    }
+
+    fn serverOptions(t: *ListenerTls, allocator: std.mem.Allocator, io: std.Io, rng: std.Random) tls.ServerOptions {
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .auth = &t.auth,
+            .client_auth = if (t.client_ca) |*ca| .{ .trust = ca, .mode = t.config.client_auth.?.mode } else null,
+            .alpn_protocols = t.config.alpn_protocols,
+            .min_version = t.config.min_version,
+            .rng = rng,
+        };
+    }
+};
+
+/// A listener while `run` serves it: the socket, and the TLS
+/// material every connection accepted on it shares.
+pub const ActiveListener = struct {
+    /// The entry in `ServerConfig.listeners` this was opened from.
+    config: *const Listener,
+    /// The bound address. A listener given port zero has its real port
+    /// here.
+    address: Address,
+    server: std.Io.net.Server,
+    tls: ?ListenerTls = null,
+
+    fn close(l: *ActiveListener, io: std.Io, allocator: std.mem.Allocator) void {
+        l.server.deinit(io);
+        if (l.tls) |*t| t.deinit(allocator);
+    }
+};
+
 fn setRequestTimeout(context: *anyopaque, io: std.Io, timeout: std.Io.Timeout) void {
     const timer: *Timer = @ptrCast(@alignCast(context));
     timer.set(io, timeout);
@@ -435,45 +495,15 @@ pub fn Server(comptime App: type) type {
         /// first. A connection waiting between requests is not counted; it
         /// has nothing to lose to the cancel that follows the drain.
         busy: std.atomic.Value(Busy),
-        /// The first listener's bound address, once `ready` is set. A
-        /// listener given port zero has its real port here.
-        address: Address,
-        /// Every listener's bound address, in `config.listeners` order. Filled
-        /// in before `ready` is set, and empty again once `run` has
+        /// The listeners being served, in `config.listeners` order. Filled
+        /// in before `listening` is set, and empty again once `run` has
         /// returned.
-        addresses: []const Address = &.{},
-        ready: std.Io.Event,
+        listeners: []const ActiveListener = &.{},
+        /// Set by `run` once every listener is accepting connections. Not set
+        /// if `run` fails before that.
+        listening: std.Io.Event,
         _middleware_registry: std.SinglyLinkedList,
         request_buffers: RequestBuffersPool,
-
-        /// A listener while `run` serves it: the socket, and the TLS
-        /// material every connection accepted on it shares.
-        const ActiveListener = struct {
-            config: *const Listener,
-            address: Address,
-            server: std.Io.net.Server,
-            tls_auth: ?tls.CertKeyPair = null,
-            tls_client_ca: ?tls.Trust = null,
-            client_auth_mode: ServerConfig.Tls.ClientAuth.Mode = .require,
-
-            fn freeTls(l: *ActiveListener, allocator: std.mem.Allocator) void {
-                if (build_options.use_tls) {
-                    if (l.tls_auth) |*auth| {
-                        auth.deinit(allocator);
-                        l.tls_auth = null;
-                    }
-                    if (l.tls_client_ca) |*trust| {
-                        trust.deinit(allocator);
-                        l.tls_client_ca = null;
-                    }
-                }
-            }
-
-            fn close(l: *ActiveListener, io: std.Io, allocator: std.mem.Allocator) void {
-                l.server.deinit(io);
-                l.freeTls(allocator);
-            }
-        };
 
         /// One accept loop. Several can share a listener's socket, so each
         /// keeps its own error rather than racing the others to store one on
@@ -500,8 +530,7 @@ pub fn Server(comptime App: type) type {
                 .config = config,
                 .active_connections = std.atomic.Value(u32).init(0),
                 .busy = .init(.{}),
-                .address = undefined,
-                .ready = .unset,
+                .listening = .unset,
                 ._middleware_registry = .{},
                 .request_buffers = .init(allocator, io, config.request.buffer_size, config.response.write_buffer_size, request_arena_reserve, config.request.arena_retain_limit),
             };
@@ -560,104 +589,89 @@ pub fn Server(comptime App: type) type {
         }
 
         fn serve(self: *Self) !void {
-            const listeners = self.configuredListeners();
+            const cfg_listeners = self.configuredListeners();
             if (self.config.max_connections) |max| {
                 if (max == 0) {
                     log.err("config.max_connections is 0, so no connection could ever be served", .{});
                     return error.NoConnectionsAllowed;
                 }
             }
+            if (self.config.request.buffer_size < idle_read_buffer_len) {
+                log.err("config.request.buffer_size is below the minimum of {d}", .{idle_read_buffer_len});
+                return error.RequestBufferTooSmall;
+            }
             if (self.config.response.write_buffer_size == 0) {
                 log.err("config.response.write_buffer_size is 0, which leaves no room to send a file through", .{});
                 return error.NoWriteBuffer;
             }
 
-            // Read once, and only when a listener sizes itself from it.
-            const cpu_count: usize = for (listeners) |cfg| {
+            const cpu_count: usize = for (cfg_listeners) |cfg| {
                 if (cfg.acceptors == null) break try cgroup.cpuCount(self.io);
             } else 1;
+
             var acceptor_count: usize = 0;
-            for (listeners) |cfg| acceptor_count += cfg.acceptorCount(cpu_count);
-            const default_backlog: u31 = for (listeners) |cfg| {
+            for (cfg_listeners) |cfg| acceptor_count += cfg.acceptorCount(cpu_count);
+
+            const default_backlog: u31 = for (cfg_listeners) |cfg| {
                 if (cfg.kernel_backlog == null) break try somaxconn(self.io);
             } else 0;
 
-            const active = try self.allocator.alloc(ActiveListener, listeners.len);
-            defer self.allocator.free(active);
-            const addresses = try self.allocator.alloc(Address, listeners.len);
-            defer self.allocator.free(addresses);
+            const listeners = try self.allocator.alloc(ActiveListener, cfg_listeners.len);
+            defer self.allocator.free(listeners);
+
             const acceptors = try self.allocator.alloc(Acceptor, acceptor_count);
             defer self.allocator.free(acceptors);
+
             var opened: usize = 0;
-            defer for (active[0..opened]) |*l| l.close(self.io, self.allocator);
-            for (listeners, active, addresses) |*cfg, *l, *address| {
+            defer for (listeners[0..opened]) |*l| l.close(self.io, self.allocator);
+
+            for (cfg_listeners, listeners) |*cfg, *l| {
                 l.* = try self.open(cfg, cfg.kernel_backlog orelse default_backlog);
                 opened += 1;
-                address.* = l.address;
             }
-            // Grouped by listener, in listener order.
+
             var next_acceptor: usize = 0;
-            for (active) |*l| {
+            for (listeners) |*l| {
                 const n = l.config.acceptorCount(cpu_count);
                 for (acceptors[next_acceptor..][0..n]) |*a| a.* = .{ .listener = l };
                 next_acceptor += n;
             }
 
-            self.addresses = addresses;
-            defer self.addresses = &.{};
-            self.address = addresses[0];
-            self.ready.set(self.io);
+            self.listeners = listeners;
+            defer self.listeners = &.{};
 
-            for (active) |*l| log.info("Listening on {f}", .{l.address});
+            // Set by the first accept loop that exits
+            var stopped: std.Io.Event = .unset;
 
-            var connections: std.Io.Group = .init;
+            var connection_tasks: std.Io.Group = .init;
+            var accept_tasks: std.Io.Group = .init;
             defer {
-                _ = self.busy.fetchOr(.{ .draining = true }, .release);
-                connections.cancel(self.io);
+                // First stop all the acceptors, so we have no new connections
+                accept_tasks.cancel(self.io);
+                // Now wait for the existing ones to drain
+                self.drainConnections();
+                connection_tasks.cancel(self.io);
             }
 
-            // Set by the first accept loop to give up; a cancel arrives
-            // through the wait instead. Either way the accept loops are
-            // stopped before the connections are, so nothing new arrives
-            // while the drain waits, and the drain runs either way: a
-            // listener failing takes the whole server down, and the
-            // requests in flight on the others deserve the same chance to
-            // finish as on a shutdown.
-            var stopped: std.Io.Event = .unset;
-            var accepting: std.Io.Group = .init;
-            defer accepting.cancel(self.io);
-            for (acceptors, 0..) |*a, i| {
-                accepting.concurrent(self.io, acceptLoop, .{ self, a, &connections, &stopped }) catch |err| {
-                    // A listener that already has a loop running is still
-                    // served, only with fewer accepts waiting. The loops for
-                    // a listener are spawned in a row, and a first one that
-                    // fails ends the run below, so a predecessor on the same
-                    // listener means one is running.
-                    if (i > 0 and acceptors[i - 1].listener == a.listener) {
-                        log.warn("Failed to spawn an extra accept loop for {f}: {}", .{ a.listener.address, err });
-                        continue;
-                    }
+            for (acceptors) |*a| {
+                accept_tasks.concurrent(self.io, acceptLoop, .{ self, a, &connection_tasks, &stopped }) catch |err| {
                     log.err("Failed to spawn the accept loop for {f}: {}", .{ a.listener.address, err });
-                    // The loops already running may have accepted by now.
-                    accepting.cancel(self.io);
-                    self.drainConnections();
                     return err;
                 };
             }
 
-            stopped.wait(self.io) catch |err| switch (err) {
-                error.Canceled => {
-                    accepting.cancel(self.io);
-                    self.drainConnections();
-                    return err;
-                },
-            };
+            self.listening.set(self.io);
+            for (listeners) |*l| log.info("Listening on {f}", .{l.address});
 
-            accepting.cancel(self.io);
-            self.drainConnections();
+            try stopped.wait(self.io);
+
+            // Joined before the errors are read, since a loop still running
+            // could be storing its own.
+            accept_tasks.cancel(self.io);
             for (acceptors) |*a| {
                 if (a.err) |err| return err;
             }
+
             // Cannot happen: `stopped` is only set by an accept loop that
             // stored its error first, and every loop was joined above.
             unreachable;
@@ -670,33 +684,8 @@ pub fn Server(comptime App: type) type {
         /// Loads the listener's TLS material and binds its socket.
         fn open(self: *Self, cfg: *const Listener, kernel_backlog: u31) !ActiveListener {
             var l: ActiveListener = .{ .config = cfg, .address = cfg.address, .server = undefined };
-            errdefer l.freeTls(self.allocator);
-
-            if (cfg.tls) |tls_cfg| {
-                if (!build_options.use_tls) {
-                    log.err("tls is set but the library was built without TLS", .{});
-                    return error.TlsNotConfigured;
-                }
-                if (tls_cfg.client_auth) |client_auth| {
-                    if (client_auth.ca == .none) {
-                        log.err("tls.client_auth.ca is .none, so no client certificate could ever verify", .{});
-                        return error.NoCertificateAuthority;
-                    }
-                    l.client_auth_mode = client_auth.mode;
-                }
-
-                l.tls_auth = tls_cfg.certificate.load(self.allocator, self.io) catch |err| {
-                    log.err("Failed to load TLS certificate/key: {}", .{err});
-                    return err;
-                };
-
-                if (tls_cfg.client_auth) |client_auth| {
-                    l.tls_client_ca = client_auth.ca.load(self.allocator, self.io) catch |err| {
-                        log.err("Failed to load client certificate authorities: {}", .{err});
-                        return err;
-                    };
-                }
-            }
+            if (cfg.tls) |*tls_cfg| l.tls = try ListenerTls.load(tls_cfg, self.allocator, self.io);
+            errdefer if (l.tls) |*t| t.deinit(self.allocator);
 
             l.server = switch (cfg.address) {
                 .ip => |ip| try ip.listen(self.io, .{
@@ -905,6 +894,23 @@ pub fn Server(comptime App: type) type {
             if (was.count == 1) self.io.futexWake(Busy, &self.busy.raw, 1);
         }
 
+        fn markIdle(self: *Self, connection: *Connection) void {
+            std.debug.assert(connection.busy);
+            connection.busy = false;
+            self.finishRequest();
+        }
+
+        /// False when the drain is on, and the connection stays idle.
+        fn markBusy(self: *Self, connection: *Connection) bool {
+            const was = self.busy.fetchAdd(.{ .count = 1 }, .acq_rel);
+            if (was.draining) {
+                self.finishRequest();
+                return false;
+            }
+            connection.busy = true;
+            return true;
+        }
+
         const RequestWait = enum {
             arrived,
             peer_gone,
@@ -916,31 +922,53 @@ pub fn Server(comptime App: type) type {
         /// Waits for the first byte of a request, with nothing in flight:
         /// the drain does not wait for a connection here, and the cancel
         /// that follows it closes the socket cleanly.
-        fn waitForRequest(self: *Self, connection: *Connection, busy: *bool) !RequestWait {
-            busy.* = false;
-            self.finishRequest();
+        ///
+        /// A connection without request buffers reads into a small buffer on
+        /// this frame, and takes a set once a request arrives. Kept off the
+        /// request path so the two don't add up on the stack.
+        noinline fn waitForRequest(self: *Self, connection: *Connection, timer: *Timer, keepalive: bool) !RequestWait {
+            var idle_read_buffer: [idle_read_buffer_len]u8 = undefined;
+            if (connection.request_buffers == null) connection.replaceReadBuffer(&idle_read_buffer);
+            defer if (connection.request_buffers == null) connection.replaceReadBuffer(&.{});
+
+            self.markIdle(connection);
 
             connection.reader.fillMore() catch |err| switch (err) {
                 error.EndOfStream => return .peer_gone,
                 error.ReadFailed => {
                     const e = connection.getReadError() orelse error.Unexpected;
-                    // Nothing is in flight between requests, so a peer that
-                    // went away here has cost us nothing.
                     if (Connection.isPeerGone(e)) return .peer_gone;
                     return e;
                 },
             };
 
-            const was = self.busy.fetchAdd(.{ .count = 1 }, .acq_rel);
-            busy.* = true;
-            if (was.draining) {
-                busy.* = false;
-                self.finishRequest();
+            if (!self.markBusy(connection)) {
                 sendBareStatus(connection, "503 Service Unavailable") catch
                     return connection.getWriteError() orelse error.Unexpected;
                 return .refused;
             }
+
+            // Before anything else, so the keepalive deadline can't cut short
+            // a request that arrived in time.
+            if (keepalive) self.armTimer(timer, self.config.timeout.request);
+            try self.acquireBuffers(connection);
             return .arrived;
+        }
+
+        fn acquireBuffers(self: *Self, connection: *Connection) !void {
+            if (connection.request_buffers != null) return;
+            const b = try self.request_buffers.acquire(@intFromPtr(connection));
+            connection.useReadBuffer(b.read_buffer);
+            connection.useWriteBuffer(b.write_buffer);
+            connection.request_buffers = b;
+        }
+
+        fn releaseBuffers(self: *Self, connection: *Connection) void {
+            const b = connection.request_buffers orelse return;
+            connection.replaceReadBuffer(&.{});
+            connection.releaseWriteBuffer();
+            self.request_buffers.release(b);
+            connection.request_buffers = null;
         }
 
         fn handleConnectionWrapper(self: *Self, l: *ActiveListener, stream: std.Io.net.Stream) std.Io.Cancelable!void {
@@ -1005,20 +1033,12 @@ pub fn Server(comptime App: type) type {
         /// time for the peer to read the answer before a reset can arrive.
         ///
         /// Throwing input away needs no request buffers, so the set is given
-        /// back first and the reads go through `idle_read_buffer`.
-        fn lingeringClose(
-            self: *Self,
-            connection: *Connection,
-            timer: *Timer,
-            idle_read_buffer: []u8,
-            buffers: *?*RequestBuffers,
-        ) !void {
-            if (buffers.*) |b| {
-                connection.replaceReadBuffer(idle_read_buffer);
-                connection.releaseWriteBuffer();
-                self.request_buffers.release(b);
-                buffers.* = null;
-            }
+        /// back first.
+        noinline fn lingeringClose(self: *Self, connection: *Connection, timer: *Timer) !void {
+            self.releaseBuffers(connection);
+            var discard_buffer: [idle_read_buffer_len]u8 = undefined;
+            connection.replaceReadBuffer(&discard_buffer);
+            defer connection.replaceReadBuffer(&.{});
             return self.linger(connection, connection.reader, timer);
         }
 
@@ -1028,7 +1048,6 @@ pub fn Server(comptime App: type) type {
         /// TLS layer above it can read no more.
         fn linger(self: *Self, connection: *Connection, reader: *std.Io.Reader, timer: *Timer) !void {
             connection.stream.shutdown(self.io, .send) catch |err| switch (err) {
-                // Already gone: nothing left to throw away.
                 error.SocketUnconnected, error.ConnectionResetByPeer, error.ConnectionAborted => return,
                 else => |e| return e,
             };
@@ -1037,8 +1056,6 @@ pub fn Server(comptime App: type) type {
             defer timer.clear(self.io);
             _ = reader.discardShort(linger_limit) catch {
                 const cause = connection.getReadError() orelse error.Unexpected;
-                // The peer hanging up is the end this waits for. The
-                // deadline arrives as a cancel, and stays one.
                 if (Connection.isPeerGone(cause)) return;
                 return cause;
             };
@@ -1047,87 +1064,55 @@ pub fn Server(comptime App: type) type {
         fn handleConnection(self: *Self, l: *ActiveListener, stream: std.Io.net.Stream, watch: ?*Watch) !void {
             defer self.releaseConnectionSlot();
 
-            // Counted since accept, so a handshake in progress is waited for
-            // like a request. Handed back and taken again in `waitForRequest`.
-            var busy = true;
-            defer if (busy) self.finishRequest();
+            var connection: Connection = undefined;
+            defer if (connection.busy) self.finishRequest();
 
             defer stream.close(self.io);
-
-            var connection: Connection = undefined;
             defer connection.deinit();
 
             var timer: Timer = .init(watch);
             defer timer.clear(self.io);
 
-            // When the listener is TLS, upgrade the accepted stream and run
-            // the request loop over the cleartext reader/writer. Otherwise
-            // run it directly over the raw stream.
-            if (build_options.use_tls) {
-                if (l.tls_auth) |*auth| {
-                    // The handshake is the one part of a connection's life
-                    // the request loop's timeout cannot cover, since that
-                    // loop does not exist yet. A peer that opens a socket
-                    // and then stalls mid-handshake would otherwise hold a
-                    // task and the connection's whole buffer reservation
-                    // for as long as it likes -- cheaper for it than a
-                    // slow request, which is bounded.
-                    {
-                        defer timer.clear(self.io);
-                        self.armTimer(&timer, self.config.timeout.request);
-
-                        const client_auth: ?ClientAuthRef = if (l.tls_client_ca) |*trust| .{
-                            .trust = trust,
-                            .mode = l.client_auth_mode,
-                        } else null;
-
-                        const tls_config = l.config.tls.?;
-                        connection.initTls(self.allocator, self.io, stream, auth, client_auth, tls_config.alpn_protocols, tls_config.min_version) catch |err| {
-                            // tls.zig only saw the ciphertext reader or
-                            // writer fail generically, so the cause is a
-                            // layer down -- and when the handshake ran out
-                            // of time, that cause is the cancel.
-                            const cause = switch (err) {
-                                error.ReadFailed => connection.getReadError() orelse err,
-                                error.WriteFailed => connection.getWriteError() orelse err,
-                                else => err,
-                            };
-                            if (cause == error.Canceled) {
-                                log.debug("TLS handshake canceled", .{});
-                                return error.Canceled;
-                            }
-                            if (Connection.isPeerGone(cause)) {
-                                log.debug("TLS handshake abandoned by peer: {}", .{cause});
-                            } else if (cause == error.OutOfMemory) {
-                                log.err("TLS handshake failed: {}", .{cause});
-                            } else {
-                                // Anyone who can reach the port can fail a
-                                // handshake at will (a scanner, a client that
-                                // rejects the certificate or sends none), so
-                                // this is not the server's error and must not
-                                // flood the error log (nginx logs these at
-                                // info too).
-                                log.info("TLS handshake failed: {}", .{cause});
-                            }
-                            // The handshake ended with an alert to the
-                            // client, which in TLS 1.3 may already have
-                            // sent its request. Closing with that unread
-                            // would reset the connection, and a reset can
-                            // throw the alert away before the client reads
-                            // it, as Windows does.
-                            if (cause != error.OutOfMemory and !Connection.isPeerGone(cause)) {
-                                try self.linger(&connection, &connection.tcp_reader.interface, &timer);
-                            }
-                            return;
-                        };
-                    }
-
-                    return self.handleRequests(l, &connection, &timer, &busy);
-                }
+            if (l.tls) |*t| {
+                if (!try self.handshake(&connection, stream, t, &timer)) return;
+            } else {
+                try connection.initPlain(self.allocator, self.io, stream);
             }
+            return self.serveRequests(l, &connection, &timer);
+        }
 
-            try connection.initPlain(self.allocator, self.io, stream);
-            return self.handleRequests(l, &connection, &timer, &busy);
+        /// Runs the handshake under the request deadline, which the request
+        /// loop can't cover yet. False when it failed and the connection is
+        /// done.
+        fn handshake(self: *Self, connection: *Connection, stream: std.Io.net.Stream, t: *ListenerTls, timer: *Timer) !bool {
+            self.armTimer(timer, self.config.timeout.request);
+            connection.initTls(self.allocator, self.io, stream, t) catch |err| {
+                // Widened: built without TLS, the stub's set has neither.
+                const e: anyerror = err;
+                const cause = switch (e) {
+                    error.ReadFailed => connection.getReadError() orelse e,
+                    error.WriteFailed => connection.getWriteError() orelse e,
+                    else => e,
+                };
+                if (cause == error.Canceled) {
+                    log.debug("TLS handshake canceled", .{});
+                    return error.Canceled;
+                }
+                if (Connection.isPeerGone(cause)) {
+                    log.debug("TLS handshake abandoned by peer: {}", .{cause});
+                    return false;
+                }
+                if (cause == error.OutOfMemory) {
+                    log.err("TLS handshake failed: {}", .{cause});
+                    return false;
+                }
+                log.info("TLS handshake failed: {}", .{cause});
+                // The client may have sent its request already; closing with
+                // it unread can lose the alert to a reset.
+                try self.linger(connection, &connection.tcp_reader.interface, timer);
+                return false;
+            };
+            return true;
         }
 
         /// Whether the peer sent, or may still send, input that was not
@@ -1150,31 +1135,79 @@ pub fn Server(comptime App: type) type {
         /// parsed, served and answered before the next is looked at, so
         /// pipelined requests are answered in order without any more
         /// machinery than a keepalive connection needs.
-        fn handleRequests(
+        fn serveRequests(
             self: *Self,
-            l: *ActiveListener,
+            l: *const ActiveListener,
             connection: *Connection,
             timer: *Timer,
-            busy: *bool,
         ) !void {
-            var idle_read_buffer: [idle_read_buffer_len]u8 = undefined;
-            connection.useReadBuffer(&idle_read_buffer);
-            var buffers: ?*RequestBuffers = null;
-            defer if (buffers) |b| {
-                connection.releaseWriteBuffer();
-                self.request_buffers.release(b);
-            };
+            defer self.releaseBuffers(connection);
 
+            // The first request is waited for under the request deadline.
+            self.armTimer(timer, self.config.timeout.request);
+            switch (try self.waitForRequest(connection, timer, false)) {
+                .arrived => {},
+                .peer_gone => return,
+                .refused => return self.lingeringClose(connection, timer),
+            }
+
+            var request_count: usize = 0;
+            var last_started_at: std.Io.Timestamp = .zero;
+
+            while (true) {
+                request_count += 1;
+                const started_at = std.Io.Timestamp.now(self.io, .real);
+                const idle = request_count == 1 or last_started_at.durationTo(started_at).nanoseconds > release_buffers_after_idle_ns;
+                last_started_at = started_at;
+
+                switch (try self.handleRequest(l, connection, timer, started_at, request_count)) {
+                    .keep_alive => {
+                        self.request_buffers.resetArena(connection.request_buffers.?);
+                        connection.rewindReader();
+                    },
+                    .close => return,
+                    .close_lingering => return self.lingeringClose(connection, timer),
+                }
+
+                // A request pipelined behind the last one is already here.
+                if (connection.reader.bufferedLen() == 0) {
+                    if (idle or !self.config.request.keep_buffers_between_requests) {
+                        self.releaseBuffers(connection);
+                    }
+                    self.armTimer(timer, self.config.timeout.keepalive);
+                    switch (try self.waitForRequest(connection, timer, true)) {
+                        .arrived => {},
+                        .peer_gone => return,
+                        .refused => return self.lingeringClose(connection, timer),
+                    }
+                } else {
+                    self.armTimer(timer, self.config.timeout.request);
+                }
+            }
+        }
+
+        const RequestOutcome = enum { keep_alive, close, close_lingering };
+
+        /// Reads one request off the connection, runs its handler and writes
+        /// the response.
+        noinline fn handleRequest(
+            self: *Self,
+            l: *const ActiveListener,
+            connection: *Connection,
+            timer: *Timer,
+            started_at: std.Io.Timestamp,
+            request_count: usize,
+        ) !RequestOutcome {
             var request: Request = .{
-                // The pooled arena, once a request has arrived.
-                .arena = undefined,
+                .arena = connection.request_buffers.?.arena.allocator(),
                 .io = self.io,
                 .transport = connection.transport(),
                 .parser = undefined,
                 .config = self.config.request,
                 .remote_address = connection.stream.socket.address,
-                .listener = l.config,
-                .secure = build_options.use_tls and l.tls_auth != null,
+                .listener = l,
+                .secure = l.tls != null,
+                .started_at = started_at,
                 ._timeout_context = timer,
                 ._set_timeout = setRequestTimeout,
             };
@@ -1182,246 +1215,193 @@ pub fn Server(comptime App: type) type {
             var parser: RequestParser = undefined;
             try parser.init(&request);
             defer parser.deinit();
-
             request.parser = &parser;
 
-            var request_count: usize = 0;
-            // A new connection releases its buffers after the first request.
-            var last_started_at: std.Io.Timestamp = .zero;
-            var idle = true;
-
-            while (true) {
-                // Nothing buffered means the next request has not begun.
-                // The first is waited for under the request deadline, which
-                // runs from accept; a later one under the keepalive
-                // deadline, and its request deadline runs from arrival. A
-                // request pipelined behind the last one is already here.
-                const first = request_count == 0;
-                if (connection.reader.bufferedLen() == 0) {
-                    if (!self.config.request.keep_buffers_between_requests or idle) {
-                        if (buffers) |b| {
-                            connection.useReadBuffer(&idle_read_buffer);
-                            connection.releaseWriteBuffer();
-                            self.request_buffers.release(b);
-                            buffers = null;
-                        }
-                    }
-                    self.armTimer(timer, if (first) self.config.timeout.request else self.config.timeout.keepalive);
-                    switch (try self.waitForRequest(connection, busy)) {
-                        .arrived => {},
-                        .peer_gone => return,
-                        // The request it refused was not read.
-                        .refused => return self.lingeringClose(connection, timer, &idle_read_buffer, &buffers),
-                    }
-                }
-                if (!first) self.armTimer(timer, self.config.timeout.request);
-                request_count += 1;
-
-                const started_at = std.Io.Timestamp.now(self.io, .real);
-                if (!first) idle = last_started_at.durationTo(started_at).nanoseconds > release_buffers_after_idle_ns;
-                last_started_at = started_at;
-                request.started_at = started_at;
-
-                if (buffers == null) {
-                    const b = try self.request_buffers.acquire(@intFromPtr(connection));
-                    buffers = b;
-                    connection.useReadBuffer(b.read_buffer);
-                    connection.useWriteBuffer(b.write_buffer);
-                    request.arena = b.arena.allocator();
-                }
-
-                parseHeaders(connection.reader, &parser) catch |err| {
-                    const status = switch (err) {
-                        error.EndOfStream => return,
-                        error.IncompleteRequest => {
-                            log.debug("Request head cut short by peer", .{});
-                            return;
-                        },
-                        error.ReadFailed => return connection.getReadError() orelse error.Unexpected,
-                        error.OutOfMemory => return error.OutOfMemory,
-                        error.HeadersTooLarge => blk: {
-                            log.debug("Request head did not fit in {d} bytes", .{self.config.request.buffer_size});
-                            break :blk if (parser.state.has_url) "431 Request Header Fields Too Large" else "414 URI Too Long";
-                        },
-                        error.TooManyHeaders => blk: {
-                            log.debug("Request had more than {d} headers", .{self.config.request.max_header_count});
-                            break :blk "431 Request Header Fields Too Large";
-                        },
-                        error.UnsupportedVersion => blk: {
-                            log.debug("Request had an unsupported HTTP version", .{});
-                            break :blk "505 HTTP Version Not Supported";
-                        },
-                        error.UnsupportedTransferEncoding => blk: {
-                            log.debug("Request had an unsupported transfer coding", .{});
-                            break :blk "501 Not Implemented";
-                        },
-                        error.InvalidMethod,
-                        error.InvalidUrl,
-                        error.InvalidHeaderToken,
-                        error.InvalidHeaderValue,
-                        error.InvalidVersion,
-                        error.InvalidStatus,
-                        error.InvalidChunkSize,
-                        error.UnexpectedContentLength,
-                        error.ClosedConnection,
-                        error.ChunkFramingTooLarge,
-                        error.InvalidHost,
-                        error.ParseFailed,
-                        => blk: {
-                            log.debug("Malformed request head: {}", .{err});
-                            break :blk "400 Bad Request";
-                        },
-                    };
-                    sendBareStatus(connection, status) catch
-                        return connection.getWriteError() orelse error.Unexpected;
-                    return self.lingeringClose(connection, timer, &idle_read_buffer, &buffers);
-                };
-
-                // This is per request, not per connection: a keepalive
-                // connection may carry a different forwarding chain on every
-                // request. Starting from the socket peer also makes an absent
-                // or invalid chain fail closed instead of retaining the last
-                // request's forwarded address.
-                request.remote_address = remoteAddress(
-                    connection.stream.socket.address,
-                    &request.headers,
-                    self.config.trusted_proxy_hops,
-                );
-
-                log.debug("Received: {f} {s}", .{ request.method, request.url });
-
-                var response = try Response.init(&request, connection, self.config.request.max_header_count);
-                defer response.deinit();
-                response.head = request.method == .head;
-                response.http10 = request.version_major == 1 and request.version_minor == 0;
-                request.response = &response;
-
-                // Handle Expect header (100-continue)
-                if (request.headers.get("Expect")) |expect| {
-                    if (std.ascii.eqlIgnoreCase(expect, "100-continue")) {
-                        // RFC 9110 10.1.1: ignored in an HTTP/1.0 request.
-                        request.expects_continue = !response.http10;
-                    } else {
-                        // Unknown Expect value - return 417
-                        response.status = .expectation_failed;
-                        response.keepalive = false;
-                        try response.write();
-                        if (hasUnreadInput(connection, &parser)) try self.lingeringClose(connection, timer, &idle_read_buffer, &buffers);
-                        return;
-                    }
-                }
-
-                // llhttp ends a CONNECT at its head, Content-Length or not,
-                // so whatever follows is not a request.
-                if (!parser.shouldKeepAlive() or request.method == .connect) {
-                    response.keepalive = false;
-                }
-
-                // Check if we've reached the request count limit
-                if (self.config.timeout.request_count) |max_count| {
-                    if (request_count >= max_count) {
-                        response.keepalive = false;
-                    }
-                }
-
-                const found = self.router.findHandler(&request) catch |err| switch (err) {
-                    // The request's own doing, and the connection is fine.
-                    error.TooManyQueryParams => {
-                        response.status = .bad_request;
-                        response.keepalive = false;
-                        try response.write();
-                        if (hasUnreadInput(connection, &parser)) try self.lingeringClose(connection, timer, &idle_read_buffer, &buffers);
-                        return;
+            parseHeaders(connection.reader, &parser) catch |err| {
+                const status = switch (err) {
+                    error.EndOfStream => return .close,
+                    error.IncompleteRequest => {
+                        log.debug("Request head cut short by peer", .{});
+                        return .close;
                     },
-                    else => |e| return e,
+                    error.ReadFailed => return connection.getReadError() orelse error.Unexpected,
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.HeadersTooLarge => blk: {
+                        log.debug("Request head did not fit in {d} bytes", .{self.config.request.buffer_size});
+                        break :blk if (parser.state.has_url) "431 Request Header Fields Too Large" else "414 URI Too Long";
+                    },
+                    error.TooManyHeaders => blk: {
+                        log.debug("Request had more than {d} headers", .{self.config.request.max_header_count});
+                        break :blk "431 Request Header Fields Too Large";
+                    },
+                    error.UnsupportedVersion => blk: {
+                        log.debug("Request had an unsupported HTTP version", .{});
+                        break :blk "505 HTTP Version Not Supported";
+                    },
+                    error.UnsupportedTransferEncoding => blk: {
+                        log.debug("Request had an unsupported transfer coding", .{});
+                        break :blk "501 Not Implemented";
+                    },
+                    error.InvalidMethod,
+                    error.InvalidUrl,
+                    error.InvalidHeaderToken,
+                    error.InvalidHeaderValue,
+                    error.InvalidVersion,
+                    error.InvalidStatus,
+                    error.InvalidChunkSize,
+                    error.UnexpectedContentLength,
+                    error.ClosedConnection,
+                    error.ChunkFramingTooLarge,
+                    error.InvalidHost,
+                    error.ParseFailed,
+                    => blk: {
+                        log.debug("Malformed request head: {}", .{err});
+                        break :blk "400 Bad Request";
+                    },
                 };
-                var executor = Executor(App){
-                    .req = &request,
-                    .res = &response,
-                    .app = self.app,
-                    .action = if (found) |r| r.action else null,
-                    .middlewares = if (found) |r| r.middlewares else self.router.middlewares,
-                    .allow = if (found == null) try self.router.allowedMethods(&request) else null,
-                };
-                executor.attachCtx();
-                defer executor.detachCtx();
-                executor.run() catch |err| {
-                    const cause = switch (err) {
-                        error.ReadFailed => connection.getReadError() orelse error.Unexpected,
-                        error.WriteFailed => connection.getWriteError() orelse error.Unexpected,
-                        else => err,
-                    };
-                    executor.complete(cause);
-                    return cause;
-                };
+                sendBareStatus(connection, status) catch
+                    return connection.getWriteError() orelse error.Unexpected;
+                return .close_lingering;
+            };
 
-                // A body over `max_body_size` closes the connection even when
-                // the reader took all of it, the same as one the drain below
-                // gives up on.
-                if (request._body_err) |e| {
-                    if (e == error.BodyTooBig) response.keepalive = false;
+            // This is per request, not per connection: a keepalive
+            // connection may carry a different forwarding chain on every
+            // request. Starting from the socket peer also makes an absent
+            // or invalid chain fail closed instead of retaining the last
+            // request's forwarded address.
+            request.remote_address = remoteAddress(
+                connection.stream.socket.address,
+                &request.headers,
+                self.config.trusted_proxy_hops,
+            );
+
+            log.debug("Received: {f} {s}", .{ request.method, request.url });
+
+            var response = try Response.init(&request, connection, self.config.request.max_header_count);
+            defer response.deinit();
+            response.head = request.method == .head;
+            response.http10 = request.version_major == 1 and request.version_minor == 0;
+            request.response = &response;
+
+            // Handle Expect header (100-continue)
+            if (request.headers.get("Expect")) |expect| {
+                if (std.ascii.eqlIgnoreCase(expect, "100-continue")) {
+                    // RFC 9110 10.1.1: ignored in an HTTP/1.0 request.
+                    request.expects_continue = !response.http10;
+                } else {
+                    // Unknown Expect value - return 417
+                    response.status = .expectation_failed;
+                    response.keepalive = false;
+                    try response.write();
+                    return if (hasUnreadInput(connection, &parser)) .close_lingering else .close;
                 }
+            }
 
-                if (!parser.isBodyComplete()) {
-                    const max = self.config.request.max_body_size;
-                    const drainable = blk: {
-                        // The peer is holding the body until it hears 100
-                        // Continue, which was never sent. There is nothing
-                        // to drain, and a read would wait for it. A
-                        // peer that sent the body anyway is not waiting, and
-                        // its body is drained like any other.
-                        if (request.expects_continue and connection.reader.bufferedLen() == 0 and parser.state.body.len == 0) break :blk false;
-                        // What the wire carried, which is what there is left
-                        // to throw away -- and still readable after decoding
-                        // took the header off.
-                        const n = request.content_length orelse break :blk false;
-                        break :blk n <= max;
-                    };
-                    if (drainable) {
-                        // No decoding: this is throwing the body away to get
-                        // back to the connection, and `max` bounds what the
-                        // peer sent rather than what it would decode to. No
-                        // buffer either: the body is dropped where it lies.
-                        var body_reader = RequestBodyReader.init(&parser, connection.transport(), &.{});
-                        if (body_reader.interface.discardShort(max + 1)) |consumed| {
-                            if (consumed > max) response.keepalive = false;
-                        } else |_| {
-                            // A cancel is the request timing out, not a body
-                            // worth giving up on quietly.
-                            if (body_reader.err) |e| if (e == error.Canceled) {
-                                executor.complete(error.Canceled);
-                                return error.Canceled;
-                            };
-                            response.keepalive = false;
-                        }
-                    } else {
-                        response.keepalive = false;
-                    }
-                }
+            // llhttp ends a CONNECT at its head, Content-Length or not,
+            // so whatever follows is not a request.
+            if (!parser.shouldKeepAlive() or request.method == .connect) {
+                response.keepalive = false;
+            }
 
-                if (self.busy.load(.acquire).draining) {
+            // Check if we've reached the request count limit
+            if (self.config.timeout.request_count) |max_count| {
+                if (request_count >= max_count) {
                     response.keepalive = false;
                 }
-
-                response.write() catch |err| {
-                    executor.complete(err);
-                    return err;
-                };
-                executor.complete(null);
-
-                if (!response.keepalive) {
-                    // Input after a 101 belongs to the upgraded protocol.
-                    if (response.status != .switching_protocols and hasUnreadInput(connection, &parser)) {
-                        try self.lingeringClose(connection, timer, &idle_read_buffer, &buffers);
-                    }
-                    break;
-                }
-
-                parser.reset();
-                request.reset();
-                self.request_buffers.resetArena(buffers.?);
-                connection.rewindReader();
             }
+
+            const found = self.router.findHandler(&request) catch |err| switch (err) {
+                // The request's own doing, and the connection is fine.
+                error.TooManyQueryParams => {
+                    response.status = .bad_request;
+                    response.keepalive = false;
+                    try response.write();
+                    return if (hasUnreadInput(connection, &parser)) .close_lingering else .close;
+                },
+                else => |e| return e,
+            };
+            var executor = Executor(App){
+                .req = &request,
+                .res = &response,
+                .app = self.app,
+                .action = if (found) |r| r.action else null,
+                .middlewares = if (found) |r| r.middlewares else self.router.middlewares,
+                .allow = if (found == null) try self.router.allowedMethods(&request) else null,
+            };
+            executor.attachCtx();
+            defer executor.detachCtx();
+            executor.run() catch |err| {
+                const cause = switch (err) {
+                    error.ReadFailed => connection.getReadError() orelse error.Unexpected,
+                    error.WriteFailed => connection.getWriteError() orelse error.Unexpected,
+                    else => err,
+                };
+                executor.complete(cause);
+                return cause;
+            };
+
+            // A body over `max_body_size` closes the connection even when
+            // the reader took all of it, the same as one the drain below
+            // gives up on.
+            if (request._body_err) |e| {
+                if (e == error.BodyTooBig) response.keepalive = false;
+            }
+
+            if (!parser.isBodyComplete()) {
+                const max = self.config.request.max_body_size;
+                const drainable = blk: {
+                    // The peer is holding the body until it hears 100
+                    // Continue, which was never sent. There is nothing
+                    // to drain, and a read would wait for it. A
+                    // peer that sent the body anyway is not waiting, and
+                    // its body is drained like any other.
+                    if (request.expects_continue and connection.reader.bufferedLen() == 0 and parser.state.body.len == 0) break :blk false;
+                    // What the wire carried, which is what there is left
+                    // to throw away -- and still readable after decoding
+                    // took the header off.
+                    const n = request.content_length orelse break :blk false;
+                    break :blk n <= max;
+                };
+                if (drainable) {
+                    // No decoding: this is throwing the body away to get
+                    // back to the connection, and `max` bounds what the
+                    // peer sent rather than what it would decode to. No
+                    // buffer either: the body is dropped where it lies.
+                    var body_reader = RequestBodyReader.init(&parser, connection.transport(), &.{});
+                    if (body_reader.interface.discardShort(max + 1)) |consumed| {
+                        if (consumed > max) response.keepalive = false;
+                    } else |_| {
+                        // A cancel is the request timing out, not a body
+                        // worth giving up on quietly.
+                        if (body_reader.err) |e| if (e == error.Canceled) {
+                            executor.complete(error.Canceled);
+                            return error.Canceled;
+                        };
+                        response.keepalive = false;
+                    }
+                } else {
+                    response.keepalive = false;
+                }
+            }
+
+            if (self.busy.load(.acquire).draining) {
+                response.keepalive = false;
+            }
+
+            response.write() catch |err| {
+                executor.complete(err);
+                return err;
+            };
+            executor.complete(null);
+
+            if (!response.keepalive) {
+                // Input after a 101 belongs to the upgraded protocol.
+                if (response.status != .switching_protocols and hasUnreadInput(connection, &parser)) {
+                    return .close_lingering;
+                }
+                return .close;
+            }
+            return .keep_alive;
         }
     };
 }

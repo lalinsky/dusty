@@ -4,7 +4,7 @@ const assets = @import("assets");
 
 fn get(server: *dusty.Server(void), path: []const u8, headers: []const u8, out: []u8) ![]const u8 {
     const io = std.testing.io;
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
 
     var write_buf: [1024]u8 = undefined;
@@ -59,7 +59,7 @@ test "assets: cached for good at the current version, revalidated at any other" 
         }
     }.run, .{&server});
     defer server_future.cancel(io) catch {};
-    try server.ready.wait(io);
+    try server.listening.wait(io);
 
     var out: [4096]u8 = undefined;
     const hashed = try get(&server, assets.url("img/logo.svg"), "", &out);
