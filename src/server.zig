@@ -1081,10 +1081,12 @@ pub fn Server(comptime App: type) type {
         fn handshake(self: *Self, connection: *Connection, stream: std.Io.net.Stream, t: *ListenerTls, timer: *Timer) !bool {
             self.armTimer(timer, self.config.timeout.request);
             connection.initTls(self.allocator, self.io, stream, t) catch |err| {
-                const cause = switch (err) {
-                    error.ReadFailed => connection.getReadError() orelse err,
-                    error.WriteFailed => connection.getWriteError() orelse err,
-                    else => err,
+                // Widened: built without TLS, the stub's set has neither.
+                const e: anyerror = err;
+                const cause = switch (e) {
+                    error.ReadFailed => connection.getReadError() orelse e,
+                    error.WriteFailed => connection.getWriteError() orelse e,
+                    else => e,
                 };
                 if (cause == error.Canceled) {
                     log.debug("TLS handshake canceled", .{});
