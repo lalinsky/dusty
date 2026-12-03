@@ -16,6 +16,7 @@ All notable changes to this project will be documented in this file.
 - A keep-alive connection whose requests come more than 500 ms apart gives its request buffers back to the pool between them, as `keep_buffers_between_requests = false` does, and a new connection does so after its first request. A busy connection takes them again and keeps them. A server holding many mostly idle connections now needs buffers only for the requests in flight.
 - `res.stream` no longer flushes the headers right away. The response is sent when the buffer fills, on `flush`, or at `end`.
 - TLS uses ztls v0.3.0, with AWS-LC 5.15.0.
+- llhttp is updated to 9.5.0. `Connection: close` followed by whitespace and another token now closes the connection, and the client accepts `Transfer-Encoding: chunked` followed by a tab.
 
 ### Fixed
 
