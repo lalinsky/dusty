@@ -281,7 +281,8 @@ pub const ServerConfig = struct {
         /// `body_read_reserve`, and that is also the limit on it -- the
         /// parsed header names and values are slices into this buffer rather
         /// than copies, so the head is held whole and cannot be read in
-        /// pieces. A head that does not fit is answered with 431.
+        /// pieces. A head that does not fit is answered with 431. At least
+        /// 1024.
         buffer_size: usize = 16384,
         /// How much of `buffer_size` is kept free past the head, for the
         /// body reader that inherits the rest of the buffer.

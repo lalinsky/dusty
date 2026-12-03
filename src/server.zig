@@ -499,8 +499,8 @@ pub fn Server(comptime App: type) type {
         /// in before `listening` is set, and empty again once `run` has
         /// returned.
         listeners: []const ActiveListener = &.{},
-        /// Set by `run` once every listener is bound and accepting
-        /// connections. Not set if `run` fails before that.
+        /// Set by `run` once every listener is bound. Not set if `run` fails
+        /// before that.
         listening: std.Io.Event,
         _middleware_registry: std.SinglyLinkedList,
         request_buffers: RequestBuffersPool,
@@ -595,6 +595,10 @@ pub fn Server(comptime App: type) type {
                     log.err("config.max_connections is 0, so no connection could ever be served", .{});
                     return error.NoConnectionsAllowed;
                 }
+            }
+            if (self.config.request.buffer_size < idle_read_buffer_len) {
+                log.err("config.request.buffer_size is below the minimum of {d}", .{idle_read_buffer_len});
+                return error.RequestBufferTooSmall;
             }
             if (self.config.response.write_buffer_size == 0) {
                 log.err("config.response.write_buffer_size is 0, which leaves no room to send a file through", .{});
@@ -1137,8 +1141,7 @@ pub fn Server(comptime App: type) type {
         ) !void {
             defer self.releaseBuffers(connection);
 
-            // The first request is waited for under the request deadline,
-            // which runs from accept.
+            // The first request is waited for under the request deadline.
             self.armTimer(timer, self.config.timeout.request);
             switch (try self.waitForRequest(connection)) {
                 .arrived => {},
