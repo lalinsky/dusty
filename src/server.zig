@@ -559,7 +559,7 @@ pub fn Server(comptime App: type) type {
         }
 
         fn serve(self: *Self) !void {
-            const listeners = self.configuredListeners();
+            const cfg_listeners = self.configuredListeners();
             if (self.config.max_connections) |max| {
                 if (max == 0) {
                     log.err("config.max_connections is 0, so no connection could ever be served", .{});
@@ -571,88 +571,74 @@ pub fn Server(comptime App: type) type {
                 return error.NoWriteBuffer;
             }
 
-            // Read once, and only when a listener sizes itself from it.
-            const cpu_count: usize = for (listeners) |cfg| {
+            const cpu_count: usize = for (cfg_listeners) |cfg| {
                 if (cfg.acceptors == null) break try cgroup.cpuCount(self.io);
             } else 1;
+
             var acceptor_count: usize = 0;
-            for (listeners) |cfg| acceptor_count += cfg.acceptorCount(cpu_count);
-            const default_backlog: u31 = for (listeners) |cfg| {
+            for (cfg_listeners) |cfg| acceptor_count += cfg.acceptorCount(cpu_count);
+
+            const default_backlog: u31 = for (cfg_listeners) |cfg| {
                 if (cfg.kernel_backlog == null) break try somaxconn(self.io);
             } else 0;
 
-            const active = try self.allocator.alloc(ActiveListener, listeners.len);
-            defer self.allocator.free(active);
+            const listeners = try self.allocator.alloc(ActiveListener, cfg_listeners.len);
+            defer self.allocator.free(listeners);
+
             const acceptors = try self.allocator.alloc(Acceptor, acceptor_count);
             defer self.allocator.free(acceptors);
+
             var opened: usize = 0;
-            defer for (active[0..opened]) |*l| l.close(self.io, self.allocator);
-            for (listeners, active) |*cfg, *l| {
+            defer for (listeners[0..opened]) |*l| l.close(self.io, self.allocator);
+
+            for (cfg_listeners, listeners) |*cfg, *l| {
                 l.* = try self.open(cfg, cfg.kernel_backlog orelse default_backlog);
                 opened += 1;
             }
-            // Grouped by listener, in listener order.
+
             var next_acceptor: usize = 0;
-            for (active) |*l| {
+            for (listeners) |*l| {
                 const n = l.config.acceptorCount(cpu_count);
                 for (acceptors[next_acceptor..][0..n]) |*a| a.* = .{ .listener = l };
                 next_acceptor += n;
             }
 
-            self.listeners = active;
+            self.listeners = listeners;
             defer self.listeners = &.{};
+
             self.ready.set(self.io);
 
-            for (active) |*l| log.info("Listening on {f}", .{l.address});
+            for (listeners) |*l| log.info("Listening on {f}", .{l.address});
 
-            var connections: std.Io.Group = .init;
+            // Set by the first accept loop that exits
+            var stopped: std.Io.Event = .unset;
+
+            var connection_tasks: std.Io.Group = .init;
+            var accept_tasks: std.Io.Group = .init;
             defer {
-                _ = self.busy.fetchOr(.{ .draining = true }, .release);
-                connections.cancel(self.io);
+                // First stop all the acceptors, so we have no new connections
+                accept_tasks.cancel(self.io);
+                // Now wait for the existing ones to drain
+                self.drainConnections();
+                connection_tasks.cancel(self.io);
             }
 
-            // Set by the first accept loop to give up; a cancel arrives
-            // through the wait instead. Either way the accept loops are
-            // stopped before the connections are, so nothing new arrives
-            // while the drain waits, and the drain runs either way: a
-            // listener failing takes the whole server down, and the
-            // requests in flight on the others deserve the same chance to
-            // finish as on a shutdown.
-            var stopped: std.Io.Event = .unset;
-            var accepting: std.Io.Group = .init;
-            defer accepting.cancel(self.io);
-            for (acceptors, 0..) |*a, i| {
-                accepting.concurrent(self.io, acceptLoop, .{ self, a, &connections, &stopped }) catch |err| {
-                    // A listener that already has a loop running is still
-                    // served, only with fewer accepts waiting. The loops for
-                    // a listener are spawned in a row, and a first one that
-                    // fails ends the run below, so a predecessor on the same
-                    // listener means one is running.
-                    if (i > 0 and acceptors[i - 1].listener == a.listener) {
-                        log.warn("Failed to spawn an extra accept loop for {f}: {}", .{ a.listener.address, err });
-                        continue;
-                    }
+            for (acceptors) |*a| {
+                accept_tasks.concurrent(self.io, acceptLoop, .{ self, a, &connection_tasks, &stopped }) catch |err| {
                     log.err("Failed to spawn the accept loop for {f}: {}", .{ a.listener.address, err });
-                    // The loops already running may have accepted by now.
-                    accepting.cancel(self.io);
-                    self.drainConnections();
                     return err;
                 };
             }
 
-            stopped.wait(self.io) catch |err| switch (err) {
-                error.Canceled => {
-                    accepting.cancel(self.io);
-                    self.drainConnections();
-                    return err;
-                },
-            };
+            try stopped.wait(self.io);
 
-            accepting.cancel(self.io);
-            self.drainConnections();
+            // Joined before the errors are read, since a loop still running
+            // could be storing its own.
+            accept_tasks.cancel(self.io);
             for (acceptors) |*a| {
                 if (a.err) |err| return err;
             }
+
             // Cannot happen: `stopped` is only set by an accept loop that
             // stored its error first, and every loop was joined above.
             unreachable;
