@@ -23,7 +23,7 @@ fn testClientServer(comptime App: type, app: *App) !void {
         fn run(s: *TestServer, test_app: *App, _io: std.Io) !void {
             try s.ready.wait(_io);
 
-            const stream = try s.address.ip.connect(_io, .{ .mode = .stream });
+            const stream = try s.listeners[0].address.ip.connect(_io, .{ .mode = .stream });
             defer stream.close(_io);
             defer stream.shutdown(_io, .both) catch {};
 
@@ -296,7 +296,7 @@ test "Server: a streamed body to an HTTP/1.0 client is not chunked" {
 
     try server.ready.wait(io);
 
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
 
     var write_buf: [256]u8 = undefined;
@@ -342,7 +342,7 @@ test "Server: a body echoed through a stream with no buffers" {
 
     try server.ready.wait(io);
 
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
 
     var write_buf: [256]u8 = undefined;
@@ -439,7 +439,7 @@ test "Server: WebSocket echo" {
         fn run(s: *dusty.Server(TestApp), _io: std.Io) !void {
             try s.ready.wait(_io);
 
-            const stream = try s.address.ip.connect(_io, .{ .mode = .stream });
+            const stream = try s.listeners[0].address.ip.connect(_io, .{ .mode = .stream });
             defer stream.close(_io);
             defer stream.shutdown(_io, .both) catch {};
 
@@ -577,7 +577,7 @@ test "Server: void app handlers" {
         fn run(s: *dusty.Server(void), _io: std.Io) !void {
             try s.ready.wait(_io);
 
-            const stream = try s.address.ip.connect(_io, .{ .mode = .stream });
+            const stream = try s.listeners[0].address.ip.connect(_io, .{ .mode = .stream });
             defer stream.close(_io);
             defer stream.shutdown(_io, .both) catch {};
 
@@ -637,7 +637,7 @@ test "Server: middleware hands the request context to the handler, fresh for eac
 
     try server.ready.wait(io);
 
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     defer stream.shutdown(io, .both) catch {};
 
@@ -703,7 +703,7 @@ test "Server: graceful shutdown drain still blocks after an earlier connection c
 
     // A connection closes before shutdown begins.
     {
-        const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+        const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
         defer stream.close(io);
         defer stream.shutdown(io, .both) catch {};
 
@@ -724,7 +724,7 @@ test "Server: graceful shutdown drain still blocks after an earlier connection c
     }
 
     // Park a slow handler so shutdown has an active connection to drain.
-    const slow_stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const slow_stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer slow_stream.close(io);
     defer slow_stream.shutdown(io, .both) catch {};
 
@@ -770,7 +770,7 @@ test "Server: 100-continue" {
         fn run(s: *dusty.Server(void), _io: std.Io) !void {
             try s.ready.wait(_io);
 
-            const stream = try s.address.ip.connect(_io, .{ .mode = .stream });
+            const stream = try s.listeners[0].address.ip.connect(_io, .{ .mode = .stream });
             defer stream.close(_io);
             defer stream.shutdown(_io, .both) catch {};
 
@@ -827,7 +827,7 @@ test "Server: no 100 Continue once the response has started" {
 
     try server.ready.wait(io);
 
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
 
     var write_buf: [1024]u8 = undefined;
@@ -909,7 +909,7 @@ test "Server: keepalive after handler ignores request body" {
 
     try server.ready.wait(io);
 
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     defer stream.shutdown(io, .both) catch {};
 
@@ -970,7 +970,7 @@ test "Server: keepalive with request buffers given back between requests" {
 
     try server.ready.wait(io);
 
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     defer stream.shutdown(io, .both) catch {};
 
@@ -1046,7 +1046,7 @@ fn expectPipelinedResponses(
 
     try server.ready.wait(io);
 
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     defer stream.shutdown(io, .both) catch {};
 
@@ -1150,7 +1150,7 @@ test "Server: a pipelined head that arrives in two parts is served" {
 
     try server.ready.wait(io);
 
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     defer stream.shutdown(io, .both) catch {};
 
@@ -1197,7 +1197,7 @@ test "Server: Connection: close on a pipelined request ends the connection after
 
     try server.ready.wait(io);
 
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     defer stream.shutdown(io, .both) catch {};
 
@@ -1237,7 +1237,7 @@ test "Server: a CONNECT ends the connection, its body unserved" {
 
     try server.ready.wait(io);
 
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     defer stream.shutdown(io, .both) catch {};
 
@@ -1295,7 +1295,7 @@ test "Server: a handler's own EndOfStream is a 500, not a vanished peer" {
 
     try server.ready.wait(io);
 
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     defer stream.shutdown(io, .both) catch {};
 
@@ -1354,7 +1354,7 @@ test "Server: handler error yields 500 and keeps the connection alive" {
 
     try server.ready.wait(io);
 
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     defer stream.shutdown(io, .both) catch {};
 
@@ -1419,7 +1419,7 @@ test "Server: an event stream is chunked and leaves the connection reusable" {
 
     try server.ready.wait(io);
 
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     defer stream.shutdown(io, .both) catch {};
 
@@ -1498,7 +1498,7 @@ test "Server: handler error after streaming started aborts the connection" {
 
     try server.ready.wait(io);
 
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     defer stream.shutdown(io, .both) catch {};
 
@@ -1571,7 +1571,7 @@ test "Server: keepalive after handler ignores a compressed request body" {
 
     try server.ready.wait(io);
 
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     defer stream.shutdown(io, .both) catch {};
 
@@ -1637,7 +1637,7 @@ test "Server: closes connection when unread body exceeds max_body_size" {
 
     try server.ready.wait(io);
 
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     defer stream.shutdown(io, .both) catch {};
 
@@ -1692,7 +1692,7 @@ test "Server: 417 Expectation Failed for unknown Expect value" {
         fn run(s: *dusty.Server(void), _io: std.Io) !void {
             try s.ready.wait(_io);
 
-            const stream = try s.address.ip.connect(_io, .{ .mode = .stream });
+            const stream = try s.listeners[0].address.ip.connect(_io, .{ .mode = .stream });
             defer stream.close(_io);
             defer stream.shutdown(_io, .both) catch {};
 
@@ -1738,7 +1738,7 @@ fn statusLineFor(raw: []const u8, out: []u8) ![]const u8 {
         fn run(s: *dusty.Server(void), _io: std.Io, request: []const u8, status_out: []u8) ![]const u8 {
             try s.ready.wait(_io);
 
-            const stream = try s.address.ip.connect(_io, .{ .mode = .stream });
+            const stream = try s.listeners[0].address.ip.connect(_io, .{ .mode = .stream });
             defer stream.close(_io);
             defer stream.shutdown(_io, .both) catch {};
 
@@ -1823,7 +1823,7 @@ test "Server: Query and Header extractors, and a 400 for a missing or bad value"
     defer server_future.cancel(io) catch {};
     try server.ready.wait(io);
 
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     defer stream.shutdown(io, .both) catch {};
 
@@ -1875,7 +1875,7 @@ test "Server: Body extractor, with an empty body and one too large" {
     defer server_future.cancel(io) catch {};
     try server.ready.wait(io);
 
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     defer stream.shutdown(io, .both) catch {};
 
@@ -1946,7 +1946,7 @@ fn expectClientErrors(answer_client_errors: bool, want: []const [2][]const u8) !
     defer server_future.cancel(io) catch {};
     try server.ready.wait(io);
 
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     defer stream.shutdown(io, .both) catch {};
 
@@ -2022,7 +2022,7 @@ fn statusLineWithUnreadBody(head: []const u8, body_len: usize, chunked: bool, ti
         fn run(s: *dusty.Server(void), _io: std.Io, request_head: []const u8, len: usize, is_chunked: bool, status_out: []u8) ![]const u8 {
             try s.ready.wait(_io);
 
-            const stream = try s.address.ip.connect(_io, .{ .mode = .stream });
+            const stream = try s.listeners[0].address.ip.connect(_io, .{ .mode = .stream });
             defer stream.close(_io);
 
             // All of it in one send, so it is all queued at the server
@@ -2099,7 +2099,7 @@ fn chunkedPost(chunks: []const u8, status: []const u8) !?anyerror {
         fn run(s: *dusty.Server(App), _io: std.Io, body: []const u8, expected_status: []const u8) !void {
             try s.ready.wait(_io);
 
-            const stream = try s.address.ip.connect(_io, .{ .mode = .stream });
+            const stream = try s.listeners[0].address.ip.connect(_io, .{ .mode = .stream });
             defer stream.close(_io);
 
             var write_buf: [1024]u8 = undefined;
@@ -2200,7 +2200,7 @@ fn bodyReadResponse(raw: []const u8, out: []u8) ![]const u8 {
     defer server_future.cancel(io) catch {};
 
     try server.ready.wait(io);
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
 
     var write_buf: [1024]u8 = undefined;
@@ -2451,7 +2451,7 @@ test "Server: a body sent without waiting for 100 Continue is drained and the co
 
     try server.ready.wait(io);
 
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     defer stream.shutdown(io, .both) catch {};
 
@@ -2507,7 +2507,7 @@ test "Server: HEAD is answered by the GET route with no body" {
     var client_future = try io.concurrent(struct {
         fn run(s: *dusty.Server(void), _io: std.Io) !void {
             try s.ready.wait(_io);
-            const stream = try s.address.ip.connect(_io, .{ .mode = .stream });
+            const stream = try s.listeners[0].address.ip.connect(_io, .{ .mode = .stream });
             defer stream.close(_io);
             defer stream.shutdown(_io, .both) catch {};
 
@@ -2572,7 +2572,7 @@ test "Server: graceful shutdown waits for a connection that finishes in time" {
 
     try server.ready.wait(io);
 
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     defer stream.shutdown(io, .both) catch {};
 
@@ -2621,9 +2621,9 @@ fn expectIdleConnectionsClosedOnShutdown(timeout: dusty.ServerConfig.Timeout) !v
     try server.ready.wait(io);
 
     // One connection idle after a request, one that never sent any.
-    const used = try server.address.ip.connect(io, .{ .mode = .stream });
+    const used = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer used.close(io);
-    const fresh = try server.address.ip.connect(io, .{ .mode = .stream });
+    const fresh = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer fresh.close(io);
 
     var write_buf: [256]u8 = undefined;
@@ -2691,7 +2691,7 @@ test "Server: a request arriving during the shutdown drain is refused, not serve
 
     try server.ready.wait(io);
 
-    const slow = try server.address.ip.connect(io, .{ .mode = .stream });
+    const slow = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer slow.close(io);
     var slow_write_buf: [256]u8 = undefined;
     var slow_writer = slow.writer(io, &slow_write_buf);
@@ -2703,7 +2703,7 @@ test "Server: a request arriving during the shutdown drain is refused, not serve
     // before the shutdown, so the server has accepted it and its handler is
     // waiting for the next one; connecting alone would leave it racing the
     // shutdown in the accept queue.
-    const idle = try server.address.ip.connect(io, .{ .mode = .stream });
+    const idle = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer idle.close(io);
     var write_buf: [256]u8 = undefined;
     var writer = idle.writer(io, &write_buf);
@@ -2776,7 +2776,7 @@ test "Server: request resolves the client through a trusted proxy" {
         fn run(s: *dusty.Server(App), _io: std.Io) !void {
             try s.ready.wait(_io);
 
-            const stream = try s.address.ip.connect(_io, .{ .mode = .stream });
+            const stream = try s.listeners[0].address.ip.connect(_io, .{ .mode = .stream });
             defer stream.close(_io);
             defer stream.shutdown(_io, .both) catch {};
 
@@ -2863,10 +2863,10 @@ test "Server: run serves every listener and tells the handler which one" {
 
         fn handle(req: *dusty.Request, res: *dusty.Response) !void {
             try std.testing.expect(!req.secure);
-            if (req.listener == first) {
+            if (req.listener.config == first) {
                 res.body = "first";
             } else {
-                try std.testing.expect(req.listener == second);
+                try std.testing.expect(req.listener.config == second);
                 res.body = "second";
             }
         }
@@ -2883,12 +2883,11 @@ test "Server: run serves every listener and tells the handler which one" {
     defer server_future.cancel(io) catch {};
 
     try server.ready.wait(io);
-    try std.testing.expectEqual(2, server.addresses.len);
-    try std.testing.expect(server.addresses[0].ip.getPort() != server.addresses[1].ip.getPort());
-    try std.testing.expectEqual(server.addresses[0].ip.getPort(), server.address.ip.getPort());
+    try std.testing.expectEqual(2, server.listeners.len);
+    try std.testing.expect(server.listeners[0].address.ip.getPort() != server.listeners[1].address.ip.getPort());
 
-    for (server.addresses, [_][]const u8{ "first", "second" }) |address, expected| {
-        const stream = try address.ip.connect(io, .{ .mode = .stream });
+    for (server.listeners, [_][]const u8{ "first", "second" }) |l, expected| {
+        const stream = try l.address.ip.connect(io, .{ .mode = .stream });
         defer stream.close(io);
         defer stream.shutdown(io, .both) catch {};
 
@@ -2907,7 +2906,7 @@ test "Server: run serves every listener and tells the handler which one" {
     }
 
     try std.testing.expectError(error.Canceled, server_future.cancel(io));
-    try std.testing.expectEqual(0, server.addresses.len);
+    try std.testing.expectEqual(0, server.listeners.len);
 }
 
 test "Server: a listener that fails to open releases the ones opened before it" {
@@ -2986,7 +2985,7 @@ test "Server: graceful shutdown waits for a request in flight on a later listene
 
     try server.ready.wait(io);
 
-    const stream = try server.addresses[1].ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[1].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     defer stream.shutdown(io, .both) catch {};
 
@@ -3033,7 +3032,7 @@ test "Server: a request head too large for the buffer gets 431, not a panic" {
         fn run(s: *dusty.Server(void), _io: std.Io) !void {
             try s.ready.wait(_io);
 
-            const stream = try s.address.ip.connect(_io, .{ .mode = .stream });
+            const stream = try s.listeners[0].address.ip.connect(_io, .{ .mode = .stream });
             defer stream.close(_io);
 
             // Comfortably past the default buffer_size,
@@ -3085,7 +3084,7 @@ test "Server: a peer that will not hang up after a 431 is hung up on anyway" {
         fn run(s: *dusty.Server(void), _io: std.Io) !void {
             try s.ready.wait(_io);
 
-            const stream = try s.address.ip.connect(_io, .{ .mode = .stream });
+            const stream = try s.listeners[0].address.ip.connect(_io, .{ .mode = .stream });
             defer stream.close(_io);
 
             var write_buf: [1024]u8 = undefined;
@@ -3147,7 +3146,7 @@ test "Server: a head that just fits is still served" {
         fn run(s: *dusty.Server(void), _io: std.Io) !void {
             try s.ready.wait(_io);
 
-            const stream = try s.address.ip.connect(_io, .{ .mode = .stream });
+            const stream = try s.listeners[0].address.ip.connect(_io, .{ .mode = .stream });
             defer stream.close(_io);
 
             var write_buf: [1024]u8 = undefined;
@@ -3213,7 +3212,7 @@ fn expectStatusForHeadOfLength(
     var client_future = try io.concurrent(struct {
         fn run(s: *S, len: usize, want: []const u8, _io: std.Io) !void {
             try s.ready.wait(_io);
-            const stream = try s.address.ip.connect(_io, .{ .mode = .stream });
+            const stream = try s.listeners[0].address.ip.connect(_io, .{ .mode = .stream });
             defer stream.close(_io);
 
             const prefix = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nX-Pad: ";
@@ -3307,7 +3306,7 @@ test "Server: max_connections caps overlap without dropping anyone" {
 
     const One = struct {
         fn run(s: *S, _io: std.Io) !void {
-            const stream = try s.address.ip.connect(_io, .{ .mode = .stream });
+            const stream = try s.listeners[0].address.ip.connect(_io, .{ .mode = .stream });
             // Closing is what frees the slot.
             defer stream.close(_io);
 
@@ -3386,14 +3385,14 @@ test "Server: a slot freed on one listener reaches a connection waiting on anoth
     // listener's accept loop goes to wait for one.
     var first_served: std.atomic.Value(bool) = .init(false);
     var release_first: std.Io.Event = .unset;
-    var first = try io.concurrent(Get.run, .{ server.addresses[0], io, &first_served, &release_first });
+    var first = try io.concurrent(Get.run, .{ server.listeners[0].address, io, &first_served, &release_first });
     defer first.cancel(io) catch {};
     while (!first_served.load(.acquire)) try io.sleep(.fromMilliseconds(10), .awake);
     try io.sleep(.fromMilliseconds(100), .awake);
 
     // Accepted on the second listener, and held there until a slot frees.
     var second_served: std.atomic.Value(bool) = .init(false);
-    var second = try io.concurrent(Get.run, .{ server.addresses[1], io, &second_served, null });
+    var second = try io.concurrent(Get.run, .{ server.listeners[1].address, io, &second_served, null });
     defer second.cancel(io) catch {};
     try io.sleep(.fromMilliseconds(100), .awake);
 
@@ -3443,7 +3442,7 @@ fn millisUntilServerHangsUp(config: dusty.ServerConfig, head: []const u8) !?i64 
 
     try server.ready.wait(io);
 
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
 
     var write_buf: [256]u8 = undefined;
@@ -3501,7 +3500,7 @@ test "Server: an idle keepalive connection is cut off by timeout.keepalive" {
 
     try server.ready.wait(io);
 
-    const stream = try server.address.ip.connect(io, .{ .mode = .stream });
+    const stream = try server.listeners[0].address.ip.connect(io, .{ .mode = .stream });
     defer stream.close(io);
 
     var write_buf: [256]u8 = undefined;

@@ -92,7 +92,8 @@ To set a cookie, see [Responses](responses.md).
 `X-Forwarded-For`.
 
 `req.secure` is true when the connection uses TLS. On a server with more than one listener,
-`req.listener` is the one the request came in on.
+`req.listener` is the one the request came in on: `req.listener.config` is its entry in the
+configuration and `req.listener.address` is the address it's bound to.
 
 ## Memory
 

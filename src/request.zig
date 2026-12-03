@@ -8,11 +8,13 @@ const Transport = @import("transport.zig").Transport;
 const ParseError = @import("parser.zig").ParseError;
 const ServerConfig = @import("config.zig").ServerConfig;
 const Listener = @import("config.zig").Listener;
+const ActiveListener = @import("server.zig").ActiveListener;
 const body_read_reserve = @import("config.zig").body_read_reserve;
 const Response = @import("response.zig").Response;
 pub const Cookie = @import("cookie.zig").Cookie;
 
-const placeholder_listener: Listener = .{ .address = .{ .ip = .{ .ip4 = .unspecified(0) } } };
+const placeholder_config: Listener = .{ .address = .{ .ip = .{ .ip4 = .unspecified(0) } } };
+const placeholder_listener: ActiveListener = .{ .config = &placeholder_config, .address = placeholder_config.address, .server = undefined };
 
 /// The per-request data an app declares as `App.RequestContext`, or an
 /// empty struct when it declares none.
@@ -100,10 +102,11 @@ pub const Request = struct {
     /// `std.Io.Threaded` substitute on accept. A forwarded address has port
     /// zero because the header does not carry the client's source port.
     remote_address: std.Io.net.IpAddress = .{ .ip4 = .unspecified(0) },
-    /// The listener the connection came in on: one of those in
-    /// `ServerConfig.listeners`, so a handler can compare it against them or
-    /// read its address. A placeholder in a request the server did not build.
-    listener: *const Listener = &placeholder_listener,
+    /// The listener the connection came in on, one of `Server.listeners`.
+    /// Its `config` points into `ServerConfig.listeners`, so a handler can
+    /// compare it against them, and its `address` is the bound one. A
+    /// placeholder in a request the server did not build.
+    listener: *const ActiveListener = &placeholder_listener,
     /// Whether the connection is TLS.
     secure: bool = false,
     /// When the request arrived, by the wall clock. Used for the `Date` header.

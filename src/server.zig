@@ -406,6 +406,38 @@ const linger_timeout: std.Io.Duration = .fromSeconds(1);
 pub const Address = @import("config.zig").Address;
 pub const Listener = @import("config.zig").Listener;
 
+/// A listener while `run` serves it: the socket, and the TLS
+/// material every connection accepted on it shares.
+pub const ActiveListener = struct {
+    /// The entry in `ServerConfig.listeners` this was opened from.
+    config: *const Listener,
+    /// The bound address. A listener given port zero has its real port
+    /// here.
+    address: Address,
+    server: std.Io.net.Server,
+    tls_auth: ?tls.CertKeyPair = null,
+    tls_client_ca: ?tls.Trust = null,
+    client_auth_mode: ServerConfig.Tls.ClientAuth.Mode = .require,
+
+    fn freeTls(l: *ActiveListener, allocator: std.mem.Allocator) void {
+        if (build_options.use_tls) {
+            if (l.tls_auth) |*auth| {
+                auth.deinit(allocator);
+                l.tls_auth = null;
+            }
+            if (l.tls_client_ca) |*trust| {
+                trust.deinit(allocator);
+                l.tls_client_ca = null;
+            }
+        }
+    }
+
+    fn close(l: *ActiveListener, io: std.Io, allocator: std.mem.Allocator) void {
+        l.server.deinit(io);
+        l.freeTls(allocator);
+    }
+};
+
 fn setRequestTimeout(context: *anyopaque, io: std.Io, timeout: std.Io.Timeout) void {
     const timer: *Timer = @ptrCast(@alignCast(context));
     timer.set(io, timeout);
@@ -435,45 +467,13 @@ pub fn Server(comptime App: type) type {
         /// first. A connection waiting between requests is not counted; it
         /// has nothing to lose to the cancel that follows the drain.
         busy: std.atomic.Value(Busy),
-        /// The first listener's bound address, once `ready` is set. A
-        /// listener given port zero has its real port here.
-        address: Address,
-        /// Every listener's bound address, in `config.listeners` order. Filled
+        /// The listeners being served, in `config.listeners` order. Filled
         /// in before `ready` is set, and empty again once `run` has
         /// returned.
-        addresses: []const Address = &.{},
+        listeners: []const ActiveListener = &.{},
         ready: std.Io.Event,
         _middleware_registry: std.SinglyLinkedList,
         request_buffers: RequestBuffersPool,
-
-        /// A listener while `run` serves it: the socket, and the TLS
-        /// material every connection accepted on it shares.
-        const ActiveListener = struct {
-            config: *const Listener,
-            address: Address,
-            server: std.Io.net.Server,
-            tls_auth: ?tls.CertKeyPair = null,
-            tls_client_ca: ?tls.Trust = null,
-            client_auth_mode: ServerConfig.Tls.ClientAuth.Mode = .require,
-
-            fn freeTls(l: *ActiveListener, allocator: std.mem.Allocator) void {
-                if (build_options.use_tls) {
-                    if (l.tls_auth) |*auth| {
-                        auth.deinit(allocator);
-                        l.tls_auth = null;
-                    }
-                    if (l.tls_client_ca) |*trust| {
-                        trust.deinit(allocator);
-                        l.tls_client_ca = null;
-                    }
-                }
-            }
-
-            fn close(l: *ActiveListener, io: std.Io, allocator: std.mem.Allocator) void {
-                l.server.deinit(io);
-                l.freeTls(allocator);
-            }
-        };
 
         /// One accept loop. Several can share a listener's socket, so each
         /// keeps its own error rather than racing the others to store one on
@@ -500,7 +500,6 @@ pub fn Server(comptime App: type) type {
                 .config = config,
                 .active_connections = std.atomic.Value(u32).init(0),
                 .busy = .init(.{}),
-                .address = undefined,
                 .ready = .unset,
                 ._middleware_registry = .{},
                 .request_buffers = .init(allocator, io, config.request.buffer_size, config.response.write_buffer_size, request_arena_reserve, config.request.arena_retain_limit),
@@ -584,16 +583,13 @@ pub fn Server(comptime App: type) type {
 
             const active = try self.allocator.alloc(ActiveListener, listeners.len);
             defer self.allocator.free(active);
-            const addresses = try self.allocator.alloc(Address, listeners.len);
-            defer self.allocator.free(addresses);
             const acceptors = try self.allocator.alloc(Acceptor, acceptor_count);
             defer self.allocator.free(acceptors);
             var opened: usize = 0;
             defer for (active[0..opened]) |*l| l.close(self.io, self.allocator);
-            for (listeners, active, addresses) |*cfg, *l, *address| {
+            for (listeners, active) |*cfg, *l| {
                 l.* = try self.open(cfg, cfg.kernel_backlog orelse default_backlog);
                 opened += 1;
-                address.* = l.address;
             }
             // Grouped by listener, in listener order.
             var next_acceptor: usize = 0;
@@ -603,9 +599,8 @@ pub fn Server(comptime App: type) type {
                 next_acceptor += n;
             }
 
-            self.addresses = addresses;
-            defer self.addresses = &.{};
-            self.address = addresses[0];
+            self.listeners = active;
+            defer self.listeners = &.{};
             self.ready.set(self.io);
 
             for (active) |*l| log.info("Listening on {f}", .{l.address});
@@ -1173,7 +1168,7 @@ pub fn Server(comptime App: type) type {
                 .parser = undefined,
                 .config = self.config.request,
                 .remote_address = connection.stream.socket.address,
-                .listener = l.config,
+                .listener = l,
                 .secure = build_options.use_tls and l.tls_auth != null,
                 ._timeout_context = timer,
                 ._set_timeout = setRequestTimeout,

@@ -27,9 +27,9 @@ test "Client: simple GET request" {
         fn run(s: *dusty.Server(void), _io: std.Io) !void {
             try s.ready.wait(_io);
 
-            const port = s.address.ip.getPort();
+            const port = s.listeners[0].address.ip.getPort();
 
-            const stream = try s.address.ip.connect(_io, .{ .mode = .stream });
+            const stream = try s.listeners[0].address.ip.connect(_io, .{ .mode = .stream });
             defer stream.close(_io);
             defer stream.shutdown(_io, .both) catch {};
 
@@ -75,7 +75,7 @@ test "Client: fetch GET request" {
         fn run(s: *dusty.Server(void), _io: std.Io) !void {
             try s.ready.wait(_io);
 
-            const port = s.address.ip.getPort();
+            const port = s.listeners[0].address.ip.getPort();
 
             var url_buf: [64]u8 = undefined;
             const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/api", .{port});
@@ -126,7 +126,7 @@ test "Client: connection pooling" {
         fn run(s: *dusty.Server(void), _io: std.Io) !void {
             try s.ready.wait(_io);
 
-            const port = s.address.ip.getPort();
+            const port = s.listeners[0].address.ip.getPort();
 
             var url_buf: [64]u8 = undefined;
             const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/test", .{port});
@@ -188,7 +188,7 @@ test "Client: pool evicts dead connection after server goes away" {
 
     try server.ready.wait(io);
 
-    const port = server.address.ip.getPort();
+    const port = server.listeners[0].address.ip.getPort();
     var url_buf: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/test", .{port});
 
@@ -274,7 +274,7 @@ test "Client: redirect failing after connection release does not double-release"
 
     try server.ready.wait(io);
 
-    const port = server.address.ip.getPort();
+    const port = server.listeners[0].address.ip.getPort();
     var url_buf: [64]u8 = undefined;
     const redirect_url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/redirect", .{port});
 
@@ -329,7 +329,7 @@ test "Client: a connection with an unread response body is drained and reused" {
 
     try server.ready.wait(io);
 
-    const port = server.address.ip.getPort();
+    const port = server.listeners[0].address.ip.getPort();
     var url_buf: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/test", .{port});
 
@@ -414,7 +414,7 @@ test "Client: pool survives concurrent fetches on a shared client" {
 
     try server.ready.wait(io);
 
-    const port = server.address.ip.getPort();
+    const port = server.listeners[0].address.ip.getPort();
     var url_buf: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/test", .{port});
 
@@ -509,7 +509,7 @@ test "Client: WebSocket upgrade" {
         fn run(s: *dusty.Server(void), _io: std.Io) !void {
             try s.ready.wait(_io);
 
-            const port = s.address.ip.getPort();
+            const port = s.listeners[0].address.ip.getPort();
 
             var url_buf: [64]u8 = undefined;
             const url = try std.fmt.bufPrint(&url_buf, "ws://127.0.0.1:{d}/ws", .{port});
@@ -654,13 +654,13 @@ test "Client: one server serves a plain listener and a TLS listener" {
             defer client.deinit();
 
             var url_buf: [64]u8 = undefined;
-            const plain_url = try std.fmt.bufPrint(&url_buf, "http://localhost:{d}/", .{s.addresses[0].ip.getPort()});
+            const plain_url = try std.fmt.bufPrint(&url_buf, "http://localhost:{d}/", .{s.listeners[0].address.ip.getPort()});
             var plain = try client.fetch(plain_url, .{});
             defer plain.deinit();
             try std.testing.expectEqual(.ok, plain.status());
             try std.testing.expectEqualStrings("in the clear", (try plain.body()).?);
 
-            const tls_url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/", .{s.addresses[1].ip.getPort()});
+            const tls_url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/", .{s.listeners[1].address.ip.getPort()});
             var secure = try client.fetch(tls_url, .{});
             defer secure.deinit();
             try std.testing.expectEqual(.ok, secure.status());
@@ -708,7 +708,7 @@ test "Client: HTTPS with the certificate, key and CA given as bytes" {
             defer client.deinit();
 
             var url_buf: [64]u8 = undefined;
-            const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/secure", .{s.address.ip.getPort()});
+            const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/secure", .{s.listeners[0].address.ip.getPort()});
 
             var response = try client.fetch(url, .{});
             defer response.deinit();
@@ -754,7 +754,7 @@ test "Client: HTTPS with a custom CA file" {
             defer client.deinit();
 
             var url_buf: [64]u8 = undefined;
-            const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/secure", .{s.address.ip.getPort()});
+            const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/secure", .{s.listeners[0].address.ip.getPort()});
 
             var response = try client.fetch(url, .{});
             defer response.deinit();
@@ -794,7 +794,7 @@ test "Server: tls.alpn_protocols is offered to the client through ALPN" {
             var trust = try ca.load(std.testing.allocator, _io);
             defer trust.deinit(std.testing.allocator);
 
-            const stream = try s.address.ip.connect(_io, .{ .mode = .stream });
+            const stream = try s.listeners[0].address.ip.connect(_io, .{ .mode = .stream });
             defer stream.close(_io);
             var read_buf: [tls.input_buffer_len]u8 = undefined;
             var write_buf: [tls.output_buffer_len]u8 = undefined;
@@ -851,7 +851,7 @@ test "Client: presents a client certificate for mutual TLS" {
         fn run(s: *dusty.Server(void), _io: std.Io) !void {
             try s.ready.wait(_io);
             var url_buf: [64]u8 = undefined;
-            const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/", .{s.address.ip.getPort()});
+            const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/", .{s.listeners[0].address.ip.getPort()});
 
             var client = dusty.Client.init(std.testing.allocator, _io, .{
                 .tls = .{
@@ -901,7 +901,7 @@ test "Server: client_auth .require rejects a client with no certificate" {
         fn run(s: *dusty.Server(void), _io: std.Io) !void {
             try s.ready.wait(_io);
             var url_buf: [64]u8 = undefined;
-            const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/", .{s.address.ip.getPort()});
+            const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/", .{s.listeners[0].address.ip.getPort()});
 
             var client = dusty.Client.init(std.testing.allocator, _io, .{
                 .tls = .{ .ca = .{ .file = .{ .path = test_cert_path } } },
@@ -949,7 +949,7 @@ test "Server: client_auth .request accepts a client with no certificate" {
         fn run(s: *dusty.Server(void), _io: std.Io) !void {
             try s.ready.wait(_io);
             var url_buf: [64]u8 = undefined;
-            const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/", .{s.address.ip.getPort()});
+            const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/", .{s.listeners[0].address.ip.getPort()});
 
             var client = dusty.Client.init(std.testing.allocator, _io, .{
                 .tls = .{ .ca = .{ .file = .{ .path = test_cert_path } } },
@@ -992,7 +992,7 @@ test "Client: rejects a server certificate the configured CA does not cover" {
     var client_future = try io.concurrent(struct {
         fn run(s: *dusty.Server(void), _io: std.Io) !void {
             try s.ready.wait(_io);
-            const port = s.address.ip.getPort();
+            const port = s.listeners[0].address.ip.getPort();
             var url_buf: [64]u8 = undefined;
             const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/", .{port});
 
@@ -1775,7 +1775,7 @@ test "Client: FetchOptions.timeout replaces the client default" {
         var client = dusty.Client.init(std.testing.allocator, io, .{ .timeout = .fromMilliseconds(100) });
         defer client.deinit();
         var url_buf: [64]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/slow", .{server.address.ip.getPort()});
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/slow", .{server.listeners[0].address.ip.getPort()});
 
         var response = try client.fetch(url, .{ .timeout = .none });
         defer response.deinit();
@@ -1845,7 +1845,7 @@ test "Client: redirects share the request's budget" {
     try server.ready.wait(io);
 
     var url_buf: [64]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/first", .{server.address.ip.getPort()});
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/first", .{server.listeners[0].address.ip.getPort()});
 
     // Each hop alone is within the limit; the two together are not.
     var client = dusty.Client.init(std.testing.allocator, io, .{ .timeout = .fromMilliseconds(150) });
@@ -1959,7 +1959,7 @@ test "Server: res.compress gzips buffered and streamed bodies for a client that 
 
         fn run(s: *dusty.Server(void), _io: std.Io) !void {
             try s.ready.wait(_io);
-            const port = s.address.ip.getPort();
+            const port = s.listeners[0].address.ip.getPort();
 
             var client = dusty.Client.init(std.testing.allocator, _io, .{});
             defer client.deinit();
