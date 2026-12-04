@@ -63,17 +63,6 @@ pub const Cookie = struct {
             return null;
         }
     };
-
-    /// Serializes as a JSON object of name to value.
-    pub fn jsonStringify(self: Cookie, jw: anytype) !void {
-        try jw.beginObject();
-        var it = self.iterator();
-        while (it.next()) |entry| {
-            try jw.objectField(entry.name);
-            try jw.write(entry.value);
-        }
-        try jw.endObject();
-    }
 };
 
 /// Options for setting a cookie in a response.
@@ -275,13 +264,6 @@ test "serializeCookie: zero max_age deletes cookie" {
     try std.testing.expectEqualStrings("sess=abc; Max-Age=0", result);
 }
 
-fn expectCookieJson(expected: []const u8, header: []const u8) !void {
-    var buf: [512]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&buf);
-    try std.json.Stringify.value(Cookie{ .header = header }, .{}, &out);
-    try std.testing.expectEqualStrings(expected, out.buffered());
-}
-
 test "Cookie: iterator" {
     var it = (Cookie{ .header = "a=1; b=2;c=3" }).iterator();
     try std.testing.expectEqualStrings("a", it.next().?.name);
@@ -306,15 +288,4 @@ test "Cookie: iterator skips what get would never match" {
     try std.testing.expectEqualStrings("ok", entry.name);
     try std.testing.expectEqualStrings("1", entry.value);
     try std.testing.expectEqual(@as(?Cookie.Iterator.Entry, null), it.next());
-}
-
-test "Cookie: jsonStringify" {
-    try expectCookieJson(
-        \\{"a":"1","b":"2"}
-    , "a=1; b=2");
-    try expectCookieJson("{}", "");
-    // An empty value is a cookie; the name alone is not.
-    try expectCookieJson(
-        \\{"a":""}
-    , "a=");
 }

@@ -37,7 +37,17 @@ pub const SessionData = @import("middleware/Session.zig").SessionData;
 pub const middleware = @import("middleware/middleware.zig");
 pub const Middleware = @import("middleware.zig").Middleware;
 pub const MiddlewareConfig = @import("middleware.zig").MiddlewareConfig;
+
 pub const Executor = @import("middleware.zig").Executor;
+
+/// json.zig, as `Request.json` and `Response.json` use it, for a type that
+/// shapes its encoding (`jsonFormat` returns a `json.StructOptions`) or for
+/// encoding JSON outside a response body. Present with the `json` build
+/// option.
+pub const json = if (@import("build_options").json) @import("json") else struct {};
+/// msgpack.zig, as `Request.msgpack` and `Response.msgpack` use it. Present
+/// with the `msgpack` build option.
+pub const msgpack = if (@import("build_options").msgpack) @import("msgpack") else struct {};
 pub const StaticOptions = @import("server/static.zig").StaticOptions;
 pub const Precompressed = @import("server/static.zig").Precompressed;
 pub const EmbeddedOptions = @import("server/static.zig").EmbeddedOptions;

@@ -66,10 +66,16 @@ const App = struct {
 /// plain-text fallback needs no allocation at all.
 fn fail(res: *Response, status: http.Status, comptime message: []const u8) void {
     res.status = status;
-    res.json(.{ .@"error" = message, .status = @intFromEnum(status) }, .{}) catch {
+    res.encode(.json, writeJson, .{ .@"error" = message, .status = @intFromEnum(status) }) catch {
         res.content_type = .text;
         res.body = message ++ "\n";
     };
+}
+
+/// Writes `value` as JSON with `std.json`, for `res.encode`. Null
+/// optional fields are left out, as httpbin does.
+fn writeJson(value: anytype, writer: *std.Io.Writer) !void {
+    try std.json.Stringify.value(value, Description.options, writer);
 }
 
 /// An address without its port, which is the origin httpbin reports.
@@ -100,6 +106,68 @@ const Origin = struct {
     }
 };
 
+/// Headers as a JSON object. A name sent more than once becomes an array,
+/// because an object can't hold the same key twice.
+const HeadersJson = struct {
+    headers: http.Headers,
+
+    pub fn jsonStringify(self: HeadersJson, jw: anytype) !void {
+        const all = self.headers.iterator();
+        try jw.beginObject();
+        for (all.keys, all.values, 0..) |name, value, i| {
+            // Later copies are written with the first.
+            if (hasName(all.keys[0..i], name)) continue;
+            try jw.objectField(name);
+            if (!hasName(all.keys[i + 1 ..], name)) {
+                try jw.write(value);
+                continue;
+            }
+            try jw.beginArray();
+            for (all.keys[i..], all.values[i..]) |other, other_value| {
+                if (std.ascii.eqlIgnoreCase(other, name)) try jw.write(other_value);
+            }
+            try jw.endArray();
+        }
+        try jw.endObject();
+    }
+
+    fn hasName(names: []const []const u8, name: []const u8) bool {
+        for (names) |other| {
+            if (std.ascii.eqlIgnoreCase(other, name)) return true;
+        }
+        return false;
+    }
+};
+
+/// Query or form parameters as a JSON object.
+const ParamsJson = struct {
+    params: http.Params,
+
+    pub fn jsonStringify(self: ParamsJson, jw: anytype) !void {
+        try jw.beginObject();
+        for (self.params.entries()) |entry| {
+            try jw.objectField(entry.key);
+            try jw.write(entry.value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Cookies as a JSON object of name to value.
+const CookiesJson = struct {
+    cookies: http.Cookie,
+
+    pub fn jsonStringify(self: CookiesJson, jw: anytype) !void {
+        try jw.beginObject();
+        var it = self.cookies.iterator();
+        while (it.next()) |entry| {
+            try jw.objectField(entry.name);
+            try jw.write(entry.value);
+        }
+        try jw.endObject();
+    }
+};
+
 /// httpbin reports an absolute URL, and clients parse it for the host, so
 /// rebuild one from the Host header rather than echoing the path.
 fn absoluteUrl(req: *Request, res: *Response) ![]const u8 {
@@ -114,13 +182,13 @@ fn absoluteUrl(req: *Request, res: *Response) ![]const u8 {
 /// reports a `method`; `json` is the exception, and is written as JSON
 /// null whenever there was a body to parse.
 const Description = struct {
-    headers: http.Headers,
-    args: http.Params,
+    headers: HeadersJson,
+    args: ParamsJson,
     url: []const u8,
     origin: Origin,
     method: ?[]const u8 = null,
     data: ?[]const u8 = null,
-    form: ?http.Params = null,
+    form: ?ParamsJson = null,
     json: ?std.json.Value = null,
     files: ?struct {} = null,
     id: ?usize = null,
@@ -137,8 +205,8 @@ const Describe = struct {
 
 fn describe(req: *Request, res: *Response, opts: Describe) !Description {
     var desc: Description = .{
-        .headers = req.headers,
-        .args = req.query,
+        .headers = .{ .headers = req.headers },
+        .args = .{ .params = req.query },
         .url = try absoluteUrl(req, res),
         .origin = .{ .address = req.remote_address },
         .method = if (opts.with_method) req.method.name() else null,
@@ -146,7 +214,7 @@ fn describe(req: *Request, res: *Response, opts: Describe) !Description {
     };
     if (opts.body) |data| {
         desc.data = data;
-        desc.form = if (req.content_type == .form) (try req.formData()).* else .{};
+        desc.form = .{ .params = if (req.content_type == .form) (try req.formData()).* else .{} };
         // Present but null when the body was not JSON, which is what a
         // client checks to see whether its POST round-tripped.
         desc.json = parseJson(res.arena, req, data) orelse .null;
@@ -188,7 +256,7 @@ fn handleIndex(_: *App, _: *Request, res: *Response) !void {
 }
 
 fn handleGet(_: *App, req: *Request, res: *Response) !void {
-    try res.json(try describe(req, res, .{}), Description.options);
+    try res.encode(.json, writeJson, try describe(req, res, .{}));
 }
 
 /// Shared by the methods that carry a body: post, put, patch, delete.
@@ -206,7 +274,7 @@ fn sendDescription(req: *Request, res: *Response, with_method: bool) !void {
         error.InvalidForm => return fail(res, .bad_request, "Invalid form body"),
         else => |e| return e,
     };
-    try res.json(desc, Description.options);
+    try res.encode(.json, writeJson, desc);
 }
 
 /// Answers whatever the request method was. Unlike the others this always
@@ -217,15 +285,15 @@ fn handleAnything(_: *App, req: *Request, res: *Response) !void {
 }
 
 fn handleHeaders(_: *App, req: *Request, res: *Response) !void {
-    try res.json(.{ .headers = req.headers }, .{});
+    try res.encode(.json, writeJson, .{ .headers = HeadersJson{ .headers = req.headers } });
 }
 
 fn handleIp(_: *App, req: *Request, res: *Response) !void {
-    try res.json(.{ .origin = Origin{ .address = req.remote_address } }, .{});
+    try res.encode(.json, writeJson, .{ .origin = Origin{ .address = req.remote_address } });
 }
 
 fn handleUserAgent(_: *App, req: *Request, res: *Response) !void {
-    try res.json(.{ .user_agent = req.headers.get("User-Agent") orelse "" }, .{});
+    try res.encode(.json, writeJson, .{ .user_agent = req.headers.get("User-Agent") orelse "" });
 }
 
 fn handleStatus(_: *App, req: *Request, res: *Response) !void {
@@ -338,7 +406,7 @@ fn handleSse(_: *App, req: *Request, res: *Response) !void {
 }
 
 fn handleCookies(_: *App, req: *Request, res: *Response) !void {
-    try res.json(.{ .cookies = req.cookies() }, .{});
+    try res.encode(.json, writeJson, .{ .cookies = CookiesJson{ .cookies = req.cookies() } });
 }
 
 fn handleCookiesSet(_: *App, req: *Request, res: *Response) !void {

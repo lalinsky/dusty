@@ -37,6 +37,16 @@
             .hash = "zlib-0.1.0-X-kZxmTyEQCJtIUdNRXSe6B4h1r1FGi0GvTcX2pvokom",
             .lazy = true,
         },
+        .json = .{
+            .url = "git+https://github.com/lalinsky/json.zig#7d1f630bd74ad16f71193efc18b260ad4df38fd9",
+            .hash = "json-0.2.0-XOh3KvaqAgBhKT4HAo75NEhHF7GpQh5awLl9pkUL0L88",
+            .lazy = true,
+        },
+        .msgpack = .{
+            .url = "git+https://github.com/lalinsky/msgpack.zig#71542a60b75389caabcd8fd9f328fb1bc74898c7",
+            .hash = "msgpack-0.10.0-ZOu9PMMrAwDhpipYQRhX6TIkkYqBB6KitpvgwQASXQMH",
+            .lazy = true,
+        },
         .ztls = .{
             .url = "git+https://github.com/lalinsky/ztls?ref=v0.3.0#4acfdd9f4669d81bce21a6928ce47049fbab15d0",
             .hash = "ztls-0.3.0-kXOuzj8SDAB7mQ_mZkFaaacBRjQeumq5V_ijzOmmEaF_",
