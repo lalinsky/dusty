@@ -3245,7 +3245,7 @@ fn expectStatusForHeadOfLength(
 
 // The read buffer is buffer_size, and the head is accepted exactly when it
 // leaves body_read_reserve of it for the body reader that inherits the rest.
-const head_buffer_len = 16384;
+const head_buffer_len = 16384 - @sizeOf(@import("server/request_buffers.zig").RequestBuffers);
 const head_limit = head_buffer_len - 1024;
 
 test "Server: a head of exactly the limit is served, body and all" {
