@@ -165,6 +165,7 @@ pub const Transport = struct {
             error.EndOfStream,
             error.ConnectionResetByPeer,
             error.BrokenPipe,
+            error.SocketUnconnected,
             => true,
             else => false,
         };
