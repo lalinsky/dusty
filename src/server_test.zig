@@ -1110,10 +1110,10 @@ test "Server: a pipelined request behind an unread body is served after it is dr
 }
 
 test "Server: a pipelined head that needs the whole read buffer is served" {
-    // Under a 1024-byte head limit the read buffer is 2048 bytes, so two
-    // heads of 1000 bytes arrive in one read. The second parses only if the
-    // first has been moved out of its way: what it left the reader would
-    // be too small for the reserve the body reader is owed.
+    // The read buffer is a little under 2048 bytes, so two heads of 850
+    // bytes arrive in one read. The second parses only if the first has
+    // been moved out of its way: what it left the reader would be too small
+    // for the reserve the body reader is owed.
     var server = dusty.Server(void).init(std.testing.allocator, std.testing.io, .{
         .listeners = loopback,
         .request = .{ .buffer_size = 2048 },
@@ -1127,7 +1127,7 @@ test "Server: a pipelined head that needs the whole read buffer is served" {
         const prefix = "GET /c HTTP/1.1\r\nHost: localhost\r\nX-Pad: ";
         const suffix = "\r\n\r\n";
         try requests.writer.writeAll(prefix);
-        try requests.writer.splatByteAll('A', 1000 - prefix.len - suffix.len);
+        try requests.writer.splatByteAll('A', 850 - prefix.len - suffix.len);
         try requests.writer.writeAll(suffix);
     }
 
@@ -3245,7 +3245,7 @@ fn expectStatusForHeadOfLength(
 
 // The read buffer is buffer_size, and the head is accepted exactly when it
 // leaves body_read_reserve of it for the body reader that inherits the rest.
-const head_buffer_len = 16384;
+const head_buffer_len = 16384 - @sizeOf(@import("server/request_buffers.zig").RequestBuffers);
 const head_limit = head_buffer_len - 1024;
 
 test "Server: a head of exactly the limit is served, body and all" {
