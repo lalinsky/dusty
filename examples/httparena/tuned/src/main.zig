@@ -239,7 +239,7 @@ pub fn main(init: std.process.Init) !void {
             256;
         pool = pg.Pool.initUri(rt.io(), init.gpa, uri, .{
             .size = max_conn,
-            .connect_on_init_count = 1,
+            .connect_on_init_count = 0,
         }) catch null;
     }
 
@@ -262,7 +262,7 @@ pub fn main(init: std.process.Init) !void {
     };
     var server = http.Server(void).init(init.gpa, rt.io(), .{
         .listeners = if (have_certs) &listeners else listeners[0..1],
-        .max_connections = 65_536,
+        .max_connections = null,
         .timeout = .{ .request = null, .keepalive = null },
     }, {});
     defer server.deinit();
