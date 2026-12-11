@@ -30,6 +30,7 @@ pub fn build(b: *std.Build) void {
     const jemalloc_dep = b.dependency("jemalloc", .{
         .target = target,
         .optimize = optimize,
+        .override = true,
     });
 
     const zt_dep = b.dependency("zt", .{

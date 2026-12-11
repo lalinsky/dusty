@@ -2,7 +2,7 @@
     .name = .dusty_arena,
     .version = "0.1.0",
     .fingerprint = 0x14457dec0f046f74,
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .paths = .{
         "build.zig",
         "build.zig.zon",
