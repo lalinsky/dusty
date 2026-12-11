@@ -2,6 +2,7 @@ const std = @import("std");
 const zio = @import("zio");
 const http = @import("dusty");
 const pg = @import("pg");
+const jemalloc = @import("jemalloc");
 const templates = @import("templates/fortunes.zig");
 
 var dataset: ?[]const DatasetItem = null;
@@ -244,7 +245,9 @@ fn specHeaders(req: *http.Request, res: *http.Response) !void {
 }
 
 pub fn main(init: std.process.Init) !void {
-    var rt = try zio.Runtime.init(init.gpa, .{ .executors = .auto });
+    const gpa = jemalloc.allocator;
+
+    var rt = try zio.Runtime.init(gpa, .{ .executors = .auto });
     defer rt.deinit();
 
     loadDataset(init.arena.allocator(), rt.io());
@@ -255,7 +258,7 @@ pub fn main(init: std.process.Init) !void {
             std.fmt.parseInt(u16, v, 10) catch 256
         else
             256;
-        pool = pg.Pool.initUri(rt.io(), init.gpa, uri, .{
+        pool = pg.Pool.initUri(rt.io(), gpa, uri, .{
             .size = max_conn,
             .connect_on_init_count = 0,
         }) catch null;
@@ -278,7 +281,7 @@ pub fn main(init: std.process.Init) !void {
             },
         },
     };
-    var server = http.Server(void).init(init.gpa, rt.io(), .{
+    var server = http.Server(void).init(gpa, rt.io(), .{
         .listeners = if (have_certs) &listeners else listeners[0..1],
         .max_connections = null,
     }, {});

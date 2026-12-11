@@ -32,6 +32,11 @@ pub fn build(b: *std.Build) void {
         .tls = .none,
     });
 
+    const jemalloc_dep = b.dependency("jemalloc", .{
+        .target = target,
+        .optimize = optimize,
+    });
+
     const zt_dep = b.dependency("zt", .{
         .target = target,
         .optimize = optimize,
@@ -54,6 +59,7 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addImport("json", json_dep.module("json"));
     exe.root_module.addImport("pg", pg_dep.module("pg"));
     exe.root_module.addImport("zt", zt_dep.module("zt"));
+    exe.root_module.addImport("jemalloc", jemalloc_dep.module("jemalloc"));
     exe.step.dependOn(templates);
     b.installArtifact(exe);
 
