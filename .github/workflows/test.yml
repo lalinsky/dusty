@@ -28,22 +28,22 @@ jobs:
         version: ${{ matrix.zig-version }}
 
     - name: Build
-      run: zig build -Dtls=ztls
+      run: zig build -Dtls=ztls -Djson=bundled -Dmsgpack=bundled
       # A cold build on 0.17 takes several times longer than on 0.16, and
       # Windows is the slowest runner.
       timeout-minutes: 15
 
     - name: Run tests
-      run: zig build test --summary all -Dtls=ztls -Dcompression=true
+      run: zig build test --summary all -Dtls=ztls -Dcompression=true -Djson=bundled -Dmsgpack=bundled
       timeout-minutes: 5
 
     - name: Run tests with ztls on libssl
       run: zig build test --summary all -Dtls=libssl
       timeout-minutes: 10
 
-    - name: Run tests without TLS and compression
+    - name: Run tests without TLS, compression, JSON and MessagePack
       if: runner.os == 'Linux'
-      run: zig build test --summary all
+      run: zig build && zig build test --summary all
       timeout-minutes: 5
 
     - name: Build httpbin example

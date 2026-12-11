@@ -10,6 +10,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .tls = .libssl,
         .compression = true,
+        .json = .bundled,
     });
     const dusty_mod = dusty_dep.module("dusty");
 

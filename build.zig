@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const TlsOption = enum { none, ztls, libssl, custom };
+const LibOption = enum { none, bundled, custom };
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -20,6 +21,16 @@ pub fn build(b: *std.Build) void {
         std.process.fatal("use_http2 needs TLS: set -Dtls to ztls, libssl or custom", .{});
     }
     const compression = b.option(bool, "compression", "Build in gzip and deflate, with zlib.zig (default: false)") orelse false;
+    const json_option = b.option(
+        LibOption,
+        "json",
+        "JSON bodies: none (default), bundled (json.zig), or custom to inject a 'json' module",
+    ) orelse .none;
+    const msgpack_option = b.option(
+        LibOption,
+        "msgpack",
+        "MessagePack bodies: none (default), bundled (msgpack.zig), or custom to inject a 'msgpack' module",
+    ) orelse .none;
 
     const mod = b.addModule("dusty", .{
         .root_source_file = b.path("src/root.zig"),
@@ -31,6 +42,8 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "use_tls", use_tls);
     build_options.addOption(bool, "use_http2", use_http2);
     build_options.addOption(bool, "compression", compression);
+    build_options.addOption(bool, "json", json_option != .none);
+    build_options.addOption(bool, "msgpack", msgpack_option != .none);
     mod.addOptions("build_options", build_options);
 
     // Default `zio` import — a marker stub that selects the portable std.Io
@@ -78,6 +91,14 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/stubs/zlib.zig"),
         });
     }
+
+    // JSON and MessagePack bodies need json.zig and msgpack.zig, lazy
+    // dependencies like zlib. Without them nothing imports the module, and
+    // `req.json`, `res.json` and the rest fail to compile if they are used.
+    // With `custom`, the application injects its own:
+    //   dusty_mod.addImport("json", custom_json_mod);
+    addLibImport(b, mod, json_option, "json", target, optimize);
+    addLibImport(b, mod, msgpack_option, "msgpack", target, optimize);
 
     const translate_c = b.addTranslateC(.{
         .root_source_file = b.path("src/llhttp/llhttp.h"),
@@ -223,7 +244,15 @@ pub fn build(b: *std.Build) void {
         "websocket_client",
     };
 
+    // These answer with JSON.
+    const json_examples = [_][]const u8{ "basic", "tls_server" };
+
     for (example_files) |name| {
+        if (json_option == .none) {
+            if (for (json_examples) |json_name| {
+                if (std.mem.eql(u8, name, json_name)) break true;
+            } else false) continue;
+        }
         const example = b.addExecutable(.{
             .name = b.fmt("{s}-example", .{name}),
             .root_module = b.createModule(.{
@@ -360,4 +389,26 @@ fn bundle(b: *std.Build, gen: *std.Build.Step.Compile, root: std.Build.LazyPath,
     _ = watch.addCopyDirectory(opts.dir, "", .{});
     run.step.dependOn(&watch.step);
     return b.createModule(.{ .root_source_file = out.path(b, "root.zig") });
+}
+
+fn addLibImport(
+    b: *std.Build,
+    mod: *std.Build.Module,
+    option: LibOption,
+    comptime name: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) void {
+    switch (option) {
+        .none => {},
+        .bundled => if (b.lazyDependency(name, .{
+            .target = target,
+            .optimize = optimize,
+        })) |dep| {
+            mod.addImport(name, dep.module(name));
+        },
+        .custom => mod.addAnonymousImport(name, .{
+            .root_source_file = b.path("src/stubs/" ++ name ++ "_injection_required.zig"),
+        }),
+    }
 }
