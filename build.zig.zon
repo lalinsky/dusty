@@ -38,8 +38,8 @@
             .lazy = true,
         },
         .ztls = .{
-            .url = "git+https://github.com/lalinsky/ztls?ref=v0.3.1#2096774b606a373189e9264f4a008d28b12af4c6",
-            .hash = "ztls-0.3.1-kXOuzqRpDACE2maE485w2SNCu4TOIG4rbabgAFss7EDe",
+            .url = "git+https://github.com/lalinsky/ztls?ref=v0.3.2#229981633e9cb010f9b5b6e7077413eb515a3b99",
+            .hash = "ztls-0.3.2-kXOuzs5sDAAnFLXacWU3TcyxNRZagRAs86ZV2OkFFN9s",
             .lazy = true,
         },
     },
