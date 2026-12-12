@@ -234,6 +234,17 @@ pub const Request = struct {
         // Nothing to stage: `allocRemaining` streams straight into the arena.
         var no_buf: [0]u8 = .{};
         var r = try self.reader(&no_buf);
+        // Without a coding, the declared length is what the handler would
+        // see, so a body over the limit is refused before any of it is read.
+        // A CONNECT has no body, whatever its Content-Length says.
+        if (r.decode == null and self.method != .connect) {
+            if (self.content_length) |n| {
+                if (n > self.config.max_body_size) {
+                    self.setBodyError(error.BodyTooBig);
+                    return error.BodyTooBig;
+                }
+            }
+        }
         const result = r.interface.allocRemaining(self.arena, .limited(self.config.max_body_size)) catch |err| switch (err) {
             error.StreamTooLong => {
                 self.setBodyError(error.BodyTooBig);
