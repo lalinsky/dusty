@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        zig-version: ['0.16.0', '0.17.0', '0.17.1']
+        zig-version: ['0.16.0', '0.17.1']
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -63,15 +63,15 @@ jobs:
     - name: Build HttpArena standard example
       run: zig build
       working-directory: examples/httparena/standard
-      # It pins a zio that needs Zig 0.17.
-      if: startsWith(matrix.zig-version, '0.17.')
+      # It pins a zio that needs Zig 0.17, and only ever runs on Linux.
+      if: startsWith(matrix.zig-version, '0.17.') && runner.os == 'Linux'
       timeout-minutes: 15
 
     - name: Build HttpArena tuned example
       run: zig build
       working-directory: examples/httparena/tuned
-      # It pins a zio that needs Zig 0.17.
-      if: startsWith(matrix.zig-version, '0.17.')
+      # It pins a zio that needs Zig 0.17, and only ever runs on Linux.
+      if: startsWith(matrix.zig-version, '0.17.') && runner.os == 'Linux'
       timeout-minutes: 15
 
     - name: Test httpbin example
