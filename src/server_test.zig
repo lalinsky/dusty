@@ -2224,6 +2224,11 @@ test "Server: a body the client got wrong is answered with a 4xx and a close" {
     try std.testing.expectStringStartsWith(res, "HTTP/1.1 413 ");
     try std.testing.expect(std.mem.indexOf(u8, res, "\r\nConnection: close\r\n") != null);
 
+    // Refused on the declared length, without waiting for a body that never comes.
+    res = try bodyReadResponse("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000000000\r\n\r\n", &buf);
+    try std.testing.expectStringStartsWith(res, "HTTP/1.1 413 ");
+    try std.testing.expect(std.mem.indexOf(u8, res, "\r\nConnection: close\r\n") != null);
+
     res = try bodyReadResponse("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", &buf);
     try std.testing.expectStringStartsWith(res, "HTTP/1.1 400 ");
     try std.testing.expect(std.mem.indexOf(u8, res, "\r\nConnection: close\r\n") != null);
