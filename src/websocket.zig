@@ -12,6 +12,7 @@ pub const WebSocket = struct {
     /// failed to go out or come in. Shared with both ends of the library,
     /// which hold unrelated `Connection` types.
     transport: Transport,
+    gpa: std.mem.Allocator,
     msg_arena: std.heap.ArenaAllocator,
     is_client: bool = false,
     prng: std.Random.DefaultPrng,
@@ -23,7 +24,12 @@ pub const WebSocket = struct {
     closed: bool = false,
     auto_responded: bool = false,
     fragmented_type: ?MessageType = null,
+    /// The message being assembled from fragments, from `gpa`: in the arena,
+    /// every time it grew would leave the old copy behind.
     fragmented_data: std.ArrayListUnmanaged(u8) = .empty,
+    /// Buffers of fragmented messages returned in this batch, freed with the
+    /// arena. The list itself is in the arena.
+    fragmented_done: std.ArrayListUnmanaged([]u8) = .empty,
     write_mutex: std.Io.Mutex = .init,
     /// When false, `send` and `ping` skip the flush after writing their
     /// frame, including when sent from other tasks, so frames collect in the
@@ -95,6 +101,7 @@ pub const WebSocket = struct {
         return .{
             .io = io,
             .transport = transport,
+            .gpa = gpa,
             .msg_arena = std.heap.ArenaAllocator.init(gpa),
             .prng = std.Random.DefaultPrng.init(seed),
         };
@@ -102,7 +109,14 @@ pub const WebSocket = struct {
 
     /// Free resources. Must be called when done with the WebSocket.
     pub fn deinit(self: *WebSocket) void {
+        self.freeFragments();
+        self.fragmented_data.deinit(self.gpa);
         self.msg_arena.deinit();
+    }
+
+    fn freeFragments(self: *WebSocket) void {
+        for (self.fragmented_done.items) |buf| self.gpa.free(buf);
+        self.fragmented_done = .empty;
     }
 
     /// Receive next message. Blocks until message arrives.
@@ -158,6 +172,7 @@ pub const WebSocket = struct {
     }
 
     fn resetMessages(self: *WebSocket) void {
+        self.freeFragments();
         _ = self.msg_arena.reset(.{ .retain_with_limit = self.arena_retain_limit });
         self.auto_responded = false;
     }
@@ -193,11 +208,41 @@ pub const WebSocket = struct {
     }
 
     fn readMessage(self: *WebSocket) !Message {
-        self.fragmented_data = .empty;
+        self.fragmented_data.clearAndFree(self.gpa);
         self.fragmented_type = null;
         while (true) {
-            const frame = try self.readFrame();
+            const header = try self.readFrameHeader();
+            switch (header.opcode) {
+                .continuation => {
+                    if (self.fragmented_type == null) {
+                        return Error.UnexpectedContinuation;
+                    }
+                    try self.readFragment(header);
+                    if (!header.fin) continue;
+                    const msg_type = self.fragmented_type.?;
+                    self.fragmented_type = null;
+                    const data = try self.takeFragments();
+                    if (msg_type == .text and !std.unicode.utf8ValidateSlice(data)) {
+                        return Error.InvalidUtf8;
+                    }
+                    return .{ .type = msg_type, .data = data };
+                },
+                .text, .binary => {
+                    // A message may not begin while another is still in
+                    // pieces, whether or not the new one is whole.
+                    if (self.fragmented_type != null) {
+                        return Error.NestedFragment;
+                    }
+                    if (!header.fin) {
+                        self.fragmented_type = header.opcode;
+                        try self.readFragment(header);
+                        continue;
+                    }
+                },
+                else => {},
+            }
 
+            const frame = try self.readFramePayload(header);
             switch (frame.opcode) {
                 .ping => {
                     // Auto-respond with pong
@@ -238,46 +283,13 @@ pub const WebSocket = struct {
                     self.auto_responded = true;
                     return .{ .type = .close, .data = reason, .close_code = close_code };
                 },
-                .continuation => {
-                    if (self.fragmented_type == null) {
-                        return Error.UnexpectedContinuation;
-                    }
-                    if (self.fragmented_data.items.len + frame.payload.len > self.max_message_size) {
-                        return Error.MessageTooLarge;
-                    }
-                    try self.fragmented_data.appendSlice(self.msg_arena.allocator(), frame.payload);
-                    if (frame.fin) {
-                        const msg_type = self.fragmented_type.?;
-                        const data = try self.fragmented_data.toOwnedSlice(self.msg_arena.allocator());
-                        self.fragmented_type = null;
-                        if (msg_type == .text and !std.unicode.utf8ValidateSlice(data)) {
-                            return Error.InvalidUtf8;
-                        }
-                        return .{ .type = msg_type, .data = data };
-                    }
-                },
                 .text, .binary => {
-                    // A message may not begin while another is still in
-                    // pieces, whether or not the new one is whole.
-                    if (self.fragmented_type != null) {
-                        return Error.NestedFragment;
+                    if (frame.opcode == .text and !std.unicode.utf8ValidateSlice(frame.payload)) {
+                        return Error.InvalidUtf8;
                     }
-                    if (frame.fin) {
-                        // Complete message in single frame
-                        if (frame.opcode == .text and !std.unicode.utf8ValidateSlice(frame.payload)) {
-                            return Error.InvalidUtf8;
-                        }
-                        return .{ .type = frame.opcode, .data = frame.payload };
-                    } else {
-                        // Start of fragmented message
-                        if (frame.payload.len > self.max_message_size) {
-                            return Error.MessageTooLarge;
-                        }
-                        self.fragmented_type = frame.opcode;
-                        self.fragmented_data.clearRetainingCapacity();
-                        try self.fragmented_data.appendSlice(self.msg_arena.allocator(), frame.payload);
-                    }
+                    return .{ .type = frame.opcode, .data = frame.payload };
                 },
+                .continuation => unreachable,
                 _ => return Error.InvalidOpcode,
             }
         }
@@ -318,7 +330,19 @@ pub const WebSocket = struct {
         payload: []const u8,
     };
 
+    const FrameHeader = struct {
+        fin: bool,
+        opcode: MessageType,
+        masked: bool,
+        mask_key: [4]u8,
+        len: usize,
+    };
+
     fn readFrame(self: *WebSocket) !Frame {
+        return self.readFramePayload(try self.readFrameHeader());
+    }
+
+    fn readFrameHeader(self: *WebSocket) !FrameHeader {
         // Read first 2 bytes (header)
         var header: [2]u8 = undefined;
         try self.transport.reader.readSliceAll(&header);
@@ -367,25 +391,60 @@ pub const WebSocket = struct {
             try self.transport.reader.readSliceAll(&mask_key);
         }
 
-        // Read payload
         if (payload_len > self.max_message_size) {
             return Error.MessageTooLarge;
         }
-        const payload = try self.msg_arena.allocator().alloc(u8, @intCast(payload_len));
-        try self.transport.reader.readSliceAll(payload);
-
-        // Unmask if needed
-        if (masked) {
-            for (payload, 0..) |*byte, i| {
-                byte.* ^= mask_key[i % 4];
-            }
-        }
-
         return .{
             .fin = fin,
             .opcode = opcode,
+            .masked = masked,
+            .mask_key = mask_key,
+            .len = @intCast(payload_len),
+        };
+    }
+
+    fn readFramePayload(self: *WebSocket, header: FrameHeader) !Frame {
+        const payload = try self.msg_arena.allocator().alloc(u8, header.len);
+        try self.readPayload(header, payload);
+        return .{
+            .fin = header.fin,
+            .opcode = header.opcode,
             .payload = payload,
         };
+    }
+
+    fn readPayload(self: *WebSocket, header: FrameHeader, dest: []u8) !void {
+        try self.transport.reader.readSliceAll(dest);
+        if (header.masked) {
+            for (dest, 0..) |*byte, i| {
+                byte.* ^= header.mask_key[i % 4];
+            }
+        }
+    }
+
+    /// Reads a fragment's payload onto the message being assembled.
+    fn readFragment(self: *WebSocket, header: FrameHeader) !void {
+        const data = &self.fragmented_data;
+        if (header.len > self.max_message_size - data.items.len) {
+            return Error.MessageTooLarge;
+        }
+        const needed = data.items.len + header.len;
+        if (needed > data.capacity) {
+            const grown = @min(@max(needed, data.capacity * 2), self.max_message_size);
+            try data.ensureTotalCapacityPrecise(self.gpa, grown);
+        }
+        try self.readPayload(header, data.unusedCapacitySlice()[0..header.len]);
+        data.items.len = needed;
+    }
+
+    /// Hands the assembled message's buffer over to the batch, which frees it
+    /// on the next receive.
+    fn takeFragments(self: *WebSocket) ![]const u8 {
+        try self.fragmented_done.ensureUnusedCapacity(self.msg_arena.allocator(), 1);
+        const data = self.fragmented_data.items;
+        self.fragmented_done.appendAssumeCapacity(self.fragmented_data.allocatedSlice());
+        self.fragmented_data = .empty;
+        return data;
     }
 
     /// Turns the sentinel a `std.Io.Writer` reports into the cause the
@@ -949,6 +1008,41 @@ test "WebSocket: receiveMany returns the buffered messages and stops at a partia
     try std.testing.expectEqualSlices(u8, &.{ 0x8A, 0 }, out.buffered());
 
     try std.testing.expectError(error.EndOfStream, ws.receiveMany());
+}
+
+test "WebSocket: fragmented messages in one batch keep their data" {
+    // Masked frames with zero mask keys: "ab" and "cd", each in two fragments.
+    const frames = [_]u8{ 0x01, 0x81, 0, 0, 0, 0, 'a' } ++
+        [_]u8{ 0x80, 0x81, 0, 0, 0, 0, 'b' } ++
+        [_]u8{ 0x02, 0x81, 0, 0, 0, 0, 'c' } ++
+        [_]u8{ 0x80, 0x81, 0, 0, 0, 0, 'd' };
+    var reader: std.Io.Reader = undefined;
+    var buf: [64]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    var ws = serverSocketOver(&frames, &reader, &out);
+    defer ws.deinit();
+
+    const msgs = try ws.receiveMany();
+    try std.testing.expectEqual(2, msgs.len);
+    try std.testing.expectEqual(.text, msgs[0].type);
+    try std.testing.expectEqualStrings("ab", msgs[0].data);
+    try std.testing.expectEqual(.binary, msgs[1].type);
+    try std.testing.expectEqualStrings("cd", msgs[1].data);
+}
+
+test "WebSocket: a fragmented message over max_message_size is refused" {
+    // Masked frames with zero mask keys: three one-byte fragments.
+    const frames = [_]u8{ 0x01, 0x81, 0, 0, 0, 0, 'a' } ++
+        [_]u8{ 0x00, 0x81, 0, 0, 0, 0, 'b' } ++
+        [_]u8{ 0x80, 0x81, 0, 0, 0, 0, 'c' };
+    var reader: std.Io.Reader = undefined;
+    var buf: [64]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    var ws = serverSocketOver(&frames, &reader, &out);
+    defer ws.deinit();
+    ws.max_message_size = 2;
+
+    try std.testing.expectError(WebSocket.Error.MessageTooLarge, ws.receive());
 }
 
 test "WebSocket: receiveMany leaves a close for the next batch" {
