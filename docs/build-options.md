@@ -53,3 +53,27 @@ the same way, see [Deployment](server/deployment.md#running-on-zio).
 `compression` builds in gzip and deflate with [zlib.zig](https://github.com/lalinsky/zlib.zig).
 It's off by default. Without it, compressed bodies can't be decoded, the client doesn't ask for
 them, and responses are sent uncompressed, even with `res.compress = true`.
+
+## json and msgpack
+
+`json` builds in JSON bodies with [json.zig](https://github.com/lalinsky/json.zig), and `msgpack`
+MessagePack bodies with [msgpack.zig](https://github.com/lalinsky/msgpack.zig). Both are `none` by
+default. Set them to `bundled` to use the version Dusty is tested with. Without them, `req.json`,
+`res.json` and the client's `response.json` don't compile, and the same goes for the `msgpack`
+ones, but you can still use `std.json`. See [Serialization](server/serialization.md).
+
+With `custom`, Dusty uses a module you provide instead, which is useful when your program depends
+on json.zig or msgpack.zig itself and you want both to use the same copy. Add it to your own
+`build.zig.zon` and import its module into Dusty's:
+
+```zig
+const dusty_dep = b.dependency("dusty", .{
+    .target = target,
+    .optimize = optimize,
+    .json = .custom,
+});
+const json = b.dependency("json", .{ .target = target, .optimize = optimize });
+dusty_dep.module("dusty").addImport("json", json.module("json"));
+```
+
+If you forget the import, the build fails with an error that tells you what to add.

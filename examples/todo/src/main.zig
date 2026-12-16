@@ -1,7 +1,6 @@
 const std = @import("std");
 const zio = @import("zio");
 const http = @import("dusty");
-const json = @import("json");
 const pg = @import("pg");
 const assets = @import("assets");
 const templates = @import("templates/todo.zig");
@@ -167,7 +166,7 @@ fn delete(app: *App, id: http.Path("id", i32), res: *http.Response) !void {
 // --8<-- [start:api]
 fn api(app: *App, req: *http.Request, res: *http.Response) !void {
     const todos = try app.queryTodos(req.arena, "SELECT id, title, done FROM todos ORDER BY id", .{});
-    try res.encode(.json, json.encode, todos);
+    try res.json(todos, .{});
 }
 // --8<-- [end:api]
 

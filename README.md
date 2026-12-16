@@ -31,6 +31,7 @@ See the [documentation](https://lalinsky.github.io/dusty/) for the full guide.
 - Transparent gzip and deflate decoding of request and response bodies, and optional gzip compression of responses
 - Server-Sent Events, and WebSocket on both the server and the client
 - Static files with conditional and range requests, and assets embedded at build time
+- JSON and MessagePack bodies through [json.zig](https://github.com/lalinsky/json.zig) and [msgpack.zig](https://github.com/lalinsky/msgpack.zig)
 - HTTP and HTTPS client with connection pooling, and Unix socket support
 - TLS on both sides, including client certificates, through [ztls](https://github.com/lalinsky/ztls), or a TLS library of your choice
 

@@ -335,40 +335,6 @@ pub const Headers = struct {
         return self.len;
     }
 
-    /// The next entry matching `name` at or after `from`, or null.
-    fn find(self: *const Headers, name: []const u8, h: u8, from: usize) ?usize {
-        for (self.hashes[from..self.len], from..) |hh, i| {
-            if (hh == h and std.ascii.eqlIgnoreCase(self.keys[i], name)) return i;
-        }
-        return null;
-    }
-
-    /// Serializes as a JSON object. HTTP lets a name appear more than
-    /// once and a JSON object cannot hold the same key twice, so those
-    /// become an array rather than a repeated key that a parser would
-    /// silently reduce to whichever copy it saw last.
-    pub fn jsonStringify(self: Headers, jw: anytype) !void {
-        try jw.beginObject();
-        for (self.keys[0..self.len], self.hashes[0..self.len], 0..) |name, h, i| {
-            // Later copies are written with the first, so skip them here.
-            if (self.find(name, h, 0).? != i) continue;
-
-            try jw.objectField(name);
-            const second = self.find(name, h, i + 1) orelse {
-                try jw.write(self.values[i]);
-                continue;
-            };
-            try jw.beginArray();
-            try jw.write(self.values[i]);
-            var next: ?usize = second;
-            while (next) |j| : (next = self.find(name, h, j + 1)) {
-                try jw.write(self.values[j]);
-            }
-            try jw.endArray();
-        }
-        try jw.endObject();
-    }
-
     pub fn iterator(self: *const Headers) Iterator {
         return .{ .keys = self.keys[0..self.len], .values = self.values[0..self.len], .pos = 0 };
     }
@@ -466,17 +432,6 @@ pub const Params = struct {
 
     pub fn iterator(self: *const Params) Iterator {
         return .{ .entries = self.entries() };
-    }
-
-    /// Serializes as a JSON object. Keys are unique here, so unlike
-    /// `Headers` every value is a plain string.
-    pub fn jsonStringify(self: Params, jw: anytype) !void {
-        try jw.beginObject();
-        for (self.entries()) |entry| {
-            try jw.objectField(entry.key);
-            try jw.write(entry.value);
-        }
-        try jw.endObject();
     }
 
     /// Yields the same `Entry` shape as `Headers.Iterator`, so a loop over
@@ -690,32 +645,26 @@ pub const ContentType = enum(u32) {
     multipart_form,
     unknown,
 
+    /// The type a `Content-Type` value names, in any case and with any
+    /// parameters. An `application/...+json` type such as
+    /// `application/problem+json` is `.json`, and `application/msgpack` and
+    /// `application/x-msgpack` are `.msgpack`.
     pub fn fromContentType(value: []const u8) ContentType {
-        if (value.len == 0) {
-            return .unknown;
+        const end = std.mem.indexOfScalar(u8, value, ';') orelse value.len;
+        const media_type = std.mem.trim(u8, value[0..end], " \t");
+
+        if (media_type.len > "application/+json".len and
+            std.ascii.startsWithIgnoreCase(media_type, "application/") and
+            std.ascii.endsWithIgnoreCase(media_type, "+json"))
+        {
+            return .json;
         }
 
         var main_buffer: [33]u8 = undefined;
-        var main_length: usize = 0;
-
-        while (main_length < value.len) {
-            if (value[main_length] == ';') {
-                break;
-            }
-
-            if (main_length >= main_buffer.len) {
-                return .unknown;
-            }
-
-            main_buffer[main_length] = std.ascii.toLower(value[main_length]);
-            main_length += 1;
-        }
-
-        if (main_length < 8) {
+        if (media_type.len < 8 or media_type.len > main_buffer.len) {
             return .unknown;
         }
-
-        const main = main_buffer[0..main_length];
+        const main = std.ascii.lowerString(&main_buffer, media_type);
         const hash = std.hash.Fnv1a_32.hash(main);
 
         if ((hash == comptime std.hash.Fnv1a_32.hash("text/plain")) and std.mem.eql(u8, main, "text/plain")) return .text;
@@ -725,6 +674,8 @@ pub const ContentType = enum(u32) {
         if ((hash == comptime std.hash.Fnv1a_32.hash("application/xml")) and std.mem.eql(u8, main, "application/xml")) return .xml;
         if ((hash == comptime std.hash.Fnv1a_32.hash("application/json")) and std.mem.eql(u8, main, "application/json")) return .json;
         if ((hash == comptime std.hash.Fnv1a_32.hash("application/vnd.msgpack")) and std.mem.eql(u8, main, "application/vnd.msgpack")) return .msgpack;
+        if ((hash == comptime std.hash.Fnv1a_32.hash("application/msgpack")) and std.mem.eql(u8, main, "application/msgpack")) return .msgpack;
+        if ((hash == comptime std.hash.Fnv1a_32.hash("application/x-msgpack")) and std.mem.eql(u8, main, "application/x-msgpack")) return .msgpack;
         if ((hash == comptime std.hash.Fnv1a_32.hash("application/cbor")) and std.mem.eql(u8, main, "application/cbor")) return .cbor;
         if ((hash == comptime std.hash.Fnv1a_32.hash("application/yaml")) and std.mem.eql(u8, main, "application/yaml")) return .yaml;
         if ((hash == comptime std.hash.Fnv1a_32.hash("image/png")) and std.mem.eql(u8, main, "image/png")) return .png;
@@ -835,6 +786,27 @@ test "ContentType: parse from Content-Type" {
     try std.testing.expectEqual(ContentType.json, ContentType.fromContentType("application/json; charset=UTF-8"));
     try std.testing.expectEqual(ContentType.form, ContentType.fromContentType("application/x-www-form-urlencoded; charset=UTF-8"));
     try std.testing.expectEqual(ContentType.unknown, ContentType.fromContentType(""));
+}
+
+test "ContentType: JSON and MessagePack variants" {
+    const cases = [_]struct { []const u8, ContentType }{
+        .{ "application/json", .json },
+        .{ "Application/JSON; charset=utf-8", .json },
+        .{ "application/json ; charset=utf-8", .json },
+        .{ "application/problem+json", .json },
+        .{ "application/vnd.api+json ; charset=utf-8", .json },
+        .{ "application/vnd.example.some-long-name.v3+json", .json },
+        .{ "application/+json", .unknown },
+        .{ "text/json+json", .unknown },
+        .{ "application/vnd.msgpack", .msgpack },
+        .{ "application/vnd.msgpack ; x=y", .msgpack },
+        .{ "application/msgpack", .msgpack },
+        .{ "Application/X-MsgPack", .msgpack },
+        .{ "text/plain", .text },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case[1], ContentType.fromContentType(case[0]));
+    }
 }
 
 test "ContentType: parse from file extension" {
@@ -977,75 +949,4 @@ test "Headers: remove compacts so later entries stay reachable" {
     try std.testing.expectEqualStrings("B", it.next().?.key);
     try std.testing.expectEqualStrings("C", it.next().?.key);
     try std.testing.expectEqual(@as(?Headers.Iterator.Entry, null), it.next());
-}
-fn expectJson(expected: []const u8, value: anytype) !void {
-    var buf: [512]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&buf);
-    try std.json.Stringify.value(value, .{}, &out);
-    try std.testing.expectEqualStrings(expected, out.buffered());
-}
-
-test "Headers: jsonStringify" {
-    var headers = try Headers.init(std.testing.allocator, 8);
-    defer headers.deinit(std.testing.allocator);
-
-    try headers.put("Host", "example.com");
-    try headers.put("Accept", "*/*");
-    try expectJson(
-        \\{"Host":"example.com","Accept":"*/*"}
-    , headers);
-}
-
-test "Headers: jsonStringify groups a repeated name into an array" {
-    var headers = try Headers.init(std.testing.allocator, 8);
-    defer headers.deinit(std.testing.allocator);
-
-    try headers.add("Host", "example.com");
-    try headers.add("X-Tag", "a");
-    try headers.add("X-Tag", "b");
-    try headers.add("X-Tag", "c");
-    // The array is written where the name first appeared, and the name is
-    // never repeated as a second key.
-    try expectJson(
-        \\{"Host":"example.com","X-Tag":["a","b","c"]}
-    , headers);
-}
-
-test "Headers: jsonStringify groups case-insensitively" {
-    var headers = try Headers.init(std.testing.allocator, 8);
-    defer headers.deinit(std.testing.allocator);
-
-    try headers.add("X-Tag", "a");
-    try headers.add("x-tag", "b");
-    try expectJson(
-        \\{"X-Tag":["a","b"]}
-    , headers);
-}
-
-test "Headers: jsonStringify escapes names and values" {
-    var headers = try Headers.init(std.testing.allocator, 8);
-    defer headers.deinit(std.testing.allocator);
-
-    try headers.put("X-Quote", "a\"b");
-    try expectJson(
-        \\{"X-Quote":"a\"b"}
-    , headers);
-}
-
-test "Headers: jsonStringify of an empty map" {
-    const headers: Headers = .{};
-    try expectJson("{}", headers);
-}
-
-test "Params: jsonStringify" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var params: Params = .{};
-    try params.put(arena.allocator(), "a", "1");
-    try expectJson(
-        \\{"a":"1"}
-    , params);
-
-    const empty: Params = .{};
-    try expectJson("{}", empty);
 }
