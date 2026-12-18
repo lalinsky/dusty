@@ -719,7 +719,7 @@ test "Server: graceful shutdown drain still blocks after an earlier connection c
     }
 
     // Wait until the server has fully torn down that connection.
-    while (server.active_connections.load(.acquire) != 0) {
+    while (server.active_connections.load(.acquire).count != 0) {
         try io.sleep(.fromMilliseconds(1), .awake);
     }
 
@@ -3417,6 +3417,24 @@ test "Server: a max_connections of zero is refused by run" {
     var server = dusty.Server(void).init(std.testing.allocator, io, .{ .listeners = loopback, .max_connections = 0 }, {});
     defer server.deinit();
     try std.testing.expectError(error.NoConnectionsAllowed, server.run());
+}
+
+test "Server: a max_connections too large to count is refused by run" {
+    const io = std.testing.io;
+    var server = dusty.Server(void).init(std.testing.allocator, io, .{ .listeners = loopback, .max_connections = 1 << 24 }, {});
+    defer server.deinit();
+    try std.testing.expectError(error.TooManyConnectionsAllowed, server.run());
+}
+
+test "Server: more than 255 acceptors in total are refused by run" {
+    const io = std.testing.io;
+    const listeners = [_]dusty.Listener{
+        .{ .address = .{ .ip = .{ .ip4 = .loopback(0) } }, .acceptors = 200 },
+        .{ .address = .{ .ip = .{ .ip4 = .loopback(0) } }, .acceptors = 56 },
+    };
+    var server = dusty.Server(void).init(std.testing.allocator, io, .{ .listeners = &listeners }, {});
+    defer server.deinit();
+    try std.testing.expectError(error.TooManyAcceptors, server.run());
 }
 
 /// Sends `head` and then stops, holding the connection open, and reports how

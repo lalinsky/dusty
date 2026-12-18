@@ -34,6 +34,10 @@ const log = std.log.scoped(.dusty);
 const min_accept_backoff_ms = 5;
 const max_accept_backoff_ms = 1000;
 
+/// How often an accept loop holding a connection it has no task for tries
+/// again, when no other connection closes sooner.
+const spawn_retry_interval: std.Io.Duration = .fromMilliseconds(100);
+
 /// Walks all X-Forwarded-For fields as one comma-separated list. Repeated
 /// fields are equivalent to one combined field, in their wire order.
 const ForwardedForIterator = struct {
@@ -490,7 +494,11 @@ pub fn Server(comptime App: type) type {
         router: Router(App),
         app: if (App == void) void else *App,
         config: ServerConfig,
-        active_connections: std.atomic.Value(u32),
+        /// Open connections, and the accept loops asleep until one closes.
+        /// One word, so a loop that registers and then sleeps on the value
+        /// it left cannot miss a close: the close either changed the word
+        /// first, and the sleep returns at once, or sees the waiter.
+        active_connections: std.atomic.Value(ActiveConnections),
         /// What the drain waits on: connections with a request in flight,
         /// from accept or the first byte of a request until they go back to
         /// waiting for one, and whether the drain is on. One word, so a
@@ -521,6 +529,11 @@ pub fn Server(comptime App: type) type {
 
         const AcceptError = @typeInfo(@typeInfo(@TypeOf(acceptConnections)).@"fn".return_type.?).error_union.error_set;
 
+        const ActiveConnections = packed struct(u32) {
+            count: u24 = 0,
+            waiters: u8 = 0,
+        };
+
         const Busy = packed struct(u32) {
             count: u31 = 0,
             draining: bool = false,
@@ -533,7 +546,7 @@ pub fn Server(comptime App: type) type {
                 .router = Router(App).init(allocator),
                 .app = app,
                 .config = config,
-                .active_connections = std.atomic.Value(u32).init(0),
+                .active_connections = .init(.{}),
                 .busy = .init(.{}),
                 .listening = .unset,
                 ._middleware_registry = .{},
@@ -600,6 +613,10 @@ pub fn Server(comptime App: type) type {
                     log.err("config.max_connections is 0, so no connection could ever be served", .{});
                     return error.NoConnectionsAllowed;
                 }
+                if (max > std.math.maxInt(@FieldType(ActiveConnections, "count"))) {
+                    log.err("config.max_connections is above the maximum of {d}; use null for no limit", .{std.math.maxInt(@FieldType(ActiveConnections, "count"))});
+                    return error.TooManyConnectionsAllowed;
+                }
             }
             if (self.config.request.buffer_size < min_request_buffer_size) {
                 log.err("config.request.buffer_size is below the minimum of {d}", .{min_request_buffer_size});
@@ -616,6 +633,11 @@ pub fn Server(comptime App: type) type {
 
             var acceptor_count: usize = 0;
             for (cfg_listeners) |cfg| acceptor_count += cfg.acceptorCount(cpu_count);
+            // Every accept loop can be a waiter in `active_connections`.
+            if (acceptor_count > std.math.maxInt(@FieldType(ActiveConnections, "waiters"))) {
+                log.err("The listeners have {d} acceptors in total, above the maximum of {d}", .{ acceptor_count, std.math.maxInt(@FieldType(ActiveConnections, "waiters")) });
+                return error.TooManyAcceptors;
+            }
 
             const default_backlog: u31 = for (cfg_listeners) |cfg| {
                 if (cfg.kernel_backlog == null) break try somaxconn(self.io);
@@ -782,13 +804,30 @@ pub fn Server(comptime App: type) type {
                     return err;
                 };
                 _ = self.busy.fetchAdd(.{ .count = 1 }, .acq_rel);
-                connections.concurrent(self.io, handleConnectionWrapper, .{ self, l, stream }) catch |err| {
-                    log.err("Failed to spawn connection handler: {}", .{err});
+                self.spawnConnection(l, stream, connections) catch |err| {
                     self.finishRequest();
                     self.releaseConnectionSlot();
                     stream.close(self.io);
+                    return err;
+                };
+            }
+        }
+
+        /// Starts the task that serves `stream`. When there is none to be
+        /// had, the connection is kept and the attempt repeated: a task
+        /// frees up when another connection closes, so the loop sleeps
+        /// until one does. Not every shortage ends that way, so it also
+        /// tries again every `spawn_retry_interval`.
+        fn spawnConnection(self: *Self, l: *ActiveListener, stream: std.Io.net.Stream, connections: *std.Io.Group) std.Io.Cancelable!void {
+            var waiting = false;
+            while (true) {
+                connections.concurrent(self.io, handleConnectionWrapper, .{ self, l, stream }) catch |err| {
+                    if (!waiting) log.warn("No task to serve a connection: {}; waiting for one", .{err});
+                    waiting = true;
+                    try self.waitForConnectionClose(.{ .duration = .{ .raw = spawn_retry_interval, .clock = .awake } });
                     continue;
                 };
+                return;
             }
         }
 
@@ -849,11 +888,14 @@ pub fn Server(comptime App: type) type {
         /// queue, `Listener.kernel_backlog` deep.
         fn waitForConnectionSlot(self: *Self) std.Io.Cancelable!void {
             const max = self.config.max_connections orelse return;
-            while (true) {
-                const active = self.active_connections.load(.acquire);
-                if (active < max) return;
-                log.debug("At the {d} connection cap; waiting for a slot", .{max});
-                try self.io.futexWait(u32, &self.active_connections.raw, active);
+            if (self.active_connections.load(.acquire).count < max) return;
+
+            log.debug("At the {d} connection cap; waiting for a slot", .{max});
+            var state = self.addWaiter();
+            defer self.removeWaiter();
+            while (state.count >= max) {
+                try self.io.futexWait(ActiveConnections, &self.active_connections.raw, state);
+                state = self.active_connections.load(.acquire);
             }
         }
 
@@ -864,32 +906,48 @@ pub fn Server(comptime App: type) type {
         /// connection the way the backlog would have, so the cap is exact.
         fn reserveConnectionSlot(self: *Self) std.Io.Cancelable!void {
             const max = self.config.max_connections orelse {
-                _ = self.active_connections.fetchAdd(1, .acq_rel);
+                _ = self.active_connections.fetchAdd(.{ .count = 1 }, .acq_rel);
                 return;
             };
-            var active = self.active_connections.load(.acquire);
+            var state = self.active_connections.load(.acquire);
             while (true) {
-                if (active >= max) {
-                    log.debug("At the {d} connection cap; waiting for a slot", .{max});
-                    try self.io.futexWait(u32, &self.active_connections.raw, active);
-                    active = self.active_connections.load(.acquire);
+                if (state.count >= max) {
+                    try self.waitForConnectionSlot();
+                    state = self.active_connections.load(.acquire);
                     continue;
                 }
-                active = self.active_connections.cmpxchgWeak(active, active + 1, .acq_rel, .acquire) orelse return;
+                var taken = state;
+                taken.count += 1;
+                state = self.active_connections.cmpxchgWeak(state, taken, .acq_rel, .acquire) orelse return;
             }
         }
 
-        /// Wakes every accept loop waiting for a slot. Waking one is not
-        /// enough: it may be a loop that goes back to blocking in `accept`
-        /// on an idle listener, while another holds a connection it cannot
-        /// serve until it is woken.
-        ///
-        /// Only a release from the cap can have anyone to wake: the count
-        /// never exceeds it, and every waiter sleeps on it being there.
+        /// Sleeps until a connection closes or `timeout` passes, whichever
+        /// is first. Can also return early for no reason.
+        fn waitForConnectionClose(self: *Self, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+            const state = self.addWaiter();
+            defer self.removeWaiter();
+            try self.io.futexWaitTimeout(ActiveConnections, &self.active_connections.raw, state, timeout);
+        }
+
+        /// Returns the value to sleep on.
+        fn addWaiter(self: *Self) ActiveConnections {
+            var state = self.active_connections.fetchAdd(.{ .waiters = 1 }, .acq_rel);
+            state.waiters += 1;
+            return state;
+        }
+
+        fn removeWaiter(self: *Self) void {
+            _ = self.active_connections.fetchSub(.{ .waiters = 1 }, .acq_rel);
+        }
+
+        /// Wakes every accept loop waiting for a connection to close. Waking
+        /// one is not enough: it may be a loop that goes back to blocking in
+        /// `accept` on an idle listener, while another holds a connection it
+        /// cannot serve until it is woken.
         fn releaseConnectionSlot(self: *Self) void {
-            const was = self.active_connections.fetchSub(1, .acq_rel);
-            const max = self.config.max_connections orelse return;
-            if (was >= max) self.io.futexWake(u32, &self.active_connections.raw, std.math.maxInt(u32));
+            const was = self.active_connections.fetchSub(.{ .count = 1 }, .acq_rel);
+            if (was.waiters != 0) self.io.futexWake(ActiveConnections, &self.active_connections.raw, std.math.maxInt(u32));
         }
 
         /// Wakes the drain when this was the last one: zero is the only
