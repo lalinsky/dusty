@@ -808,7 +808,13 @@ pub fn Server(comptime App: type) type {
                     self.finishRequest();
                     self.slots.release(self.io);
                     stream.close(self.io);
-                    return err;
+                    switch (err) {
+                        error.Canceled => return error.Canceled,
+                        error.Timeout => {
+                            log.err("No task to serve a connection within the request timeout; closing it", .{});
+                            continue;
+                        },
+                    }
                 };
             }
         }
@@ -817,13 +823,25 @@ pub fn Server(comptime App: type) type {
         /// had, the connection is kept and the attempt repeated: a task
         /// frees up when another connection closes, so the loop sleeps
         /// until one does. Not every shortage ends that way, so it also
-        /// tries again every `spawn_retry_interval`.
-        fn spawnConnection(self: *Self, l: *ActiveListener, stream: std.Io.net.Stream, connections: *std.Io.Group) std.Io.Cancelable!void {
-            var waiting = false;
+        /// tries again every `spawn_retry_interval`. A connection still
+        /// without a task after `timeout.request` fails with `Timeout`.
+        fn spawnConnection(self: *Self, l: *ActiveListener, stream: std.Io.net.Stream, connections: *std.Io.Group) (std.Io.Cancelable || error{Timeout})!void {
+            // Set by the first failure, so the clock is not read for a
+            // connection that gets its task at once.
+            var deadline: ?std.Io.Timeout = null;
             while (true) {
                 connections.concurrent(self.io, handleConnectionWrapper, .{ self, l, stream }) catch |err| {
-                    if (!waiting) log.warn("No task to serve a connection: {}; waiting for one", .{err});
-                    waiting = true;
+                    if (deadline) |d| {
+                        if (d.toTimestamp(self.io)) |at| {
+                            if (std.Io.Clock.Timestamp.now(self.io, .awake).compare(.gte, at)) return error.Timeout;
+                        }
+                    } else {
+                        log.warn("No task to serve a connection: {}; waiting for one", .{err});
+                        deadline = if (self.config.timeout.request) |duration|
+                            std.Io.Timeout.toDeadline(.{ .duration = .{ .raw = duration, .clock = .awake } }, self.io)
+                        else
+                            .none;
+                    }
                     try self.slots.waitForRelease(self.io, .{ .duration = .{ .raw = spawn_retry_interval, .clock = .awake } });
                     continue;
                 };
