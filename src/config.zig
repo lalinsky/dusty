@@ -182,7 +182,8 @@ pub const ServerConfig = struct {
     trusted_proxy_hops: usize = 0,
     /// How many connections may be open at once. At the cap the server stops
     /// accepting; what arrives meanwhile waits in the kernel's accept queue,
-    /// `Listener.kernel_backlog` deep. Null lifts the cap.
+    /// `Listener.kernel_backlog` deep. Null lifts the cap. The largest cap
+    /// is 16,777,215.
     max_connections: ?u32 = 10_000,
     /// TLS is per listener: see `Listener.tls`.
     pub const Tls = struct {
