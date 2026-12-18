@@ -130,13 +130,15 @@ pub const Listener = struct {
     /// CPU quota, and at least two: 2 on 4 CPUs, 5 on 48, 7 on 128. Past
     /// that, more loops on one socket stop paying for themselves, and on
     /// short connections start to cost.
-    acceptors: ?u16 = null,
+    ///
+    /// A server can run 255 accept loops, over all of its listeners.
+    acceptors: ?u8 = null,
 
     /// The number of accept loops, with `cpu_count` standing in for the
     /// CPUs the process may use when `acceptors` is null.
-    pub fn acceptorCount(self: *const Listener, cpu_count: usize) u16 {
+    pub fn acceptorCount(self: *const Listener, cpu_count: usize) u8 {
         if (self.acceptors) |n| return @max(1, n);
-        return @intCast(@min(@max(2, std.math.log2_int(usize, @max(1, cpu_count))), std.math.maxInt(u16)));
+        return @max(2, std.math.log2_int(usize, @max(1, cpu_count)));
     }
 };
 
@@ -180,7 +182,8 @@ pub const ServerConfig = struct {
     trusted_proxy_hops: usize = 0,
     /// How many connections may be open at once. At the cap the server stops
     /// accepting; what arrives meanwhile waits in the kernel's accept queue,
-    /// `Listener.kernel_backlog` deep. Null lifts the cap.
+    /// `Listener.kernel_backlog` deep. Null lifts the cap. The largest cap
+    /// is 16,777,215.
     max_connections: ?u32 = 10_000,
     /// TLS is per listener: see `Listener.tls`.
     pub const Tls = struct {
