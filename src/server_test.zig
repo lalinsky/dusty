@@ -719,7 +719,7 @@ test "Server: graceful shutdown drain still blocks after an earlier connection c
     }
 
     // Wait until the server has fully torn down that connection.
-    while (server.active_connections.load(.acquire).count != 0) {
+    while (server.slots.count() != 0) {
         try io.sleep(.fromMilliseconds(1), .awake);
     }
 
